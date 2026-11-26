@@ -28,16 +28,41 @@ func main() {
 
 	m := metrics.New()
 
-	// sink is a nil literal until the object storage service exists: a typed
-	// nil pointer here would make the interface non-nil.
-	disp := services.NewDispatcher(services.DispatcherConfig{
+	// Cancelled by SIGINT/SIGTERM; also stops the bucket retry loop if MinIO
+	// never comes up.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	store, err := services.NewMinioStore(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Bucket, cfg.S3UseSSL)
+	if err != nil {
+		log.Error("object storage client", "endpoint", cfg.S3Endpoint, "error", err)
+		os.Exit(1)
+	}
+	// disp is created below; the callback only runs after Start, so the
+	// closure sees the assigned value.
+	var disp *services.Dispatcher
+	integ := services.NewIntegrationService(store, cfg.S3Bucket, log,
+		services.WithObserve(m.S3Op),
+		services.WithOnError(func(op string, err error) {
+			disp.Publish(services.Event{
+				Kind:   services.KindError,
+				Action: op,
+				Code:   http.StatusServiceUnavailable,
+				Err:    err.Error(),
+				At:     time.Now().UTC(),
+			})
+		}),
+	)
+
+	disp = services.NewDispatcher(services.DispatcherConfig{
 		AuditBuffer:   4096,
 		NotifyBuffer:  1024,
 		ErrorsBuffer:  1024,
 		BatchSize:     cfg.AuditBatchSize,
 		FlushInterval: cfg.AuditFlushInterval,
-	}, log, nil, m)
+	}, log, integ, m)
 	disp.Start()
+	integ.Start(ctx)
 	for _, w := range []string{services.WorkerAudit, services.WorkerNotify, services.WorkerErrors} {
 		if err := m.RegisterQueueLength(w, func() int { return disp.QueueLen(w) }); err != nil {
 			log.Error("register queue gauge", "worker", w, "error", err)
@@ -46,7 +71,7 @@ func main() {
 	}
 
 	users := services.NewUserService()
-	router := handlers.NewRouter(handlers.Deps{Users: users, Events: disp, Log: log})
+	router := handlers.NewRouter(handlers.Deps{Users: users, Events: disp, Integration: integ, Log: log})
 	router.Handle("/metrics", m.Handler()).Methods(http.MethodGet)
 
 	// Only writes are rate limited: a global limit on GET would turn most of a
@@ -72,9 +97,6 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	serveErr := make(chan error, 1)
 	go func() {
