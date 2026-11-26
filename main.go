@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -25,10 +26,27 @@ func main() {
 	log := utils.NewLogger(cfg.LogLevel, os.Stdout)
 	log.Info("service starting", "config", cfg)
 
-	users := services.NewUserService()
-	router := handlers.NewRouter(handlers.Deps{Users: users, Log: log})
-
 	m := metrics.New()
+
+	// sink is a nil literal until the object storage service exists: a typed
+	// nil pointer here would make the interface non-nil.
+	disp := services.NewDispatcher(services.DispatcherConfig{
+		AuditBuffer:   4096,
+		NotifyBuffer:  1024,
+		ErrorsBuffer:  1024,
+		BatchSize:     cfg.AuditBatchSize,
+		FlushInterval: cfg.AuditFlushInterval,
+	}, log, nil, m)
+	disp.Start()
+	for _, w := range []string{services.WorkerAudit, services.WorkerNotify, services.WorkerErrors} {
+		if err := m.RegisterQueueLength(w, func() int { return disp.QueueLen(w) }); err != nil {
+			log.Error("register queue gauge", "worker", w, "error", err)
+			os.Exit(1)
+		}
+	}
+
+	users := services.NewUserService()
+	router := handlers.NewRouter(handlers.Deps{Users: users, Events: disp, Log: log})
 	router.Handle("/metrics", m.Handler()).Methods(http.MethodGet)
 
 	// Only writes are rate limited: a global limit on GET would turn most of a
@@ -37,7 +55,16 @@ func main() {
 	lim.OnLimited = m.RateLimited
 
 	// recover -> metrics -> limiter -> router: metrics see 404, 405 and 429 too.
-	handler := utils.Recover(log, nil)(m.Middleware(router, lim.Middleware(router)))
+	handler := utils.Recover(log, func(r *http.Request, v any, stack []byte) {
+		disp.Publish(services.Event{
+			Kind:      services.KindError,
+			Action:    utils.CodeInternal,
+			Code:      http.StatusInternalServerError,
+			Err:       fmt.Sprintf("%s %s: %v\n%s", r.Method, r.URL.Path, v, stack),
+			RequestID: utils.RequestID(r.Context()),
+			At:        time.Now().UTC(),
+		})
+	})(m.Middleware(router, lim.Middleware(router)))
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -72,6 +99,10 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("http shutdown", "error", err)
+	}
+	log.Info("http server stopped")
+	if err := disp.Shutdown(shutdownCtx); err != nil {
+		log.Error("dispatcher shutdown", "error", err)
 	}
 	log.Info("shutdown complete")
 }
