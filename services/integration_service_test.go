@@ -454,7 +454,7 @@ func TestIntegration_NilServiceIsNotReady(t *testing.T) {
 }
 
 func TestIntegration_NoSecretInLogs(t *testing.T) {
-	const ak, sk = "minioadmin-test-ak", "minioadmin-test-sk"
+	const ak, sk = "test-access-key-4f1a", "test-secret-key-9c2e"
 	var buf bytes.Buffer
 	log := integrationTestLogger(&buf)
 	secrets := func() {
@@ -516,8 +516,8 @@ func TestIntegration_MinioRoundTrip(t *testing.T) {
 		t.Skip("S3_TEST_ENDPOINT is not set")
 	}
 	ak, sk := os.Getenv("S3_TEST_ACCESS_KEY"), os.Getenv("S3_TEST_SECRET_KEY")
-	if ak == "" {
-		ak, sk = "minioadmin", "minioadmin"
+	if ak == "" || sk == "" {
+		t.Skip("set S3_TEST_ACCESS_KEY and S3_TEST_SECRET_KEY")
 	}
 	const bucket = "users-audit-test"
 	store, err := NewMinioStore(endpoint, ak, sk, bucket, false)
