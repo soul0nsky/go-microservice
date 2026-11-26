@@ -31,9 +31,17 @@ func main() {
 	m := metrics.New()
 	router.Handle("/metrics", m.Handler()).Methods(http.MethodGet)
 
+	// Only writes are rate limited: a global limit on GET would turn most of a
+	// 500-connection load test into 429 responses.
+	lim := utils.NewWritesLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst, time.Now)
+	lim.OnLimited = m.RateLimited
+
+	// recover -> metrics -> limiter -> router: metrics see 404, 405 and 429 too.
+	handler := utils.Recover(log, nil)(m.Middleware(router, lim.Middleware(router)))
+
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           utils.Recover(log, nil)(router),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
