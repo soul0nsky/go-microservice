@@ -1,0 +1,5 @@
+.env
+service
+*.out
+*.log
+coverage*

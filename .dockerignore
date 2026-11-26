@@ -1,0 +1,10 @@
+.git
+*.md
+!README.md
+deploy/
+scripts/
+docs/
+service
+*.out
+*.log
+.env

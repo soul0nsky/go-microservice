@@ -1,0 +1,70 @@
+services:
+  minio:
+    build: deploy/minio
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    # healthcheck comes from the image (wget /minio/health/live)
+
+  app:
+    build: .
+    environment:
+      HTTP_ADDR: ${HTTP_ADDR:-:8080}
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-1000}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-5000}
+      S3_ENDPOINT: ${S3_ENDPOINT:-minio:9000}
+      S3_BUCKET: ${S3_BUCKET:-users-audit}
+      S3_USE_SSL: ${S3_USE_SSL:-false}
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      AUDIT_BATCH_SIZE: ${AUDIT_BATCH_SIZE:-100}
+      AUDIT_FLUSH_INTERVAL: ${AUDIT_FLUSH_INTERVAL:-5s}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-10s}
+    ports:
+      - "8080:8080"
+    ulimits:
+      nofile: 65536
+    # Longer than SHUTDOWN_TIMEOUT, otherwise Docker kills the process mid-drain.
+    stop_grace_period: 15s
+    depends_on:
+      minio:
+        condition: service_healthy
+    # healthcheck comes from the image (wget /healthz)
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      app:
+        condition: service_healthy
+
+  # Load generator, started on demand:
+  #   docker compose run --rm wrk wrk -t12 -c500 -d60s http://localhost:8080/api/users
+  # It shares the app's network namespace, so localhost is the service itself.
+  wrk:
+    build: deploy/wrk
+    profiles: ["load"]
+    network_mode: "service:app"
+    ulimits:
+      nofile: 65536
+    depends_on:
+      - app
+    volumes:
+      - ./scripts:/scripts:ro
+
+volumes:
+  minio-data: {}
