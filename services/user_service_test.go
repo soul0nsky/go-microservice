@@ -17,7 +17,7 @@ func userSvcInput(n int) models.UserInput {
 func TestUserService_IDsStartAtOne(t *testing.T) {
 	s := NewUserService()
 	for want := int64(1); want <= 3; want++ {
-		// A client-supplied id must not leak into storage.
+		// id от клиента не должен попасть в хранилище.
 		in := userSvcInput(int(want))
 		in.ID = 99
 		if got := s.Create(in); got.ID != want {

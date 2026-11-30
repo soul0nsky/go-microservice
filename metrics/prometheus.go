@@ -12,15 +12,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// latencyBuckets start at 25 microseconds because handlers answer in tens of
-// microseconds; the default buckets would put nearly everything in the first.
+// latencyBuckets начинаются с 25 микросекунд. Обработчики отвечают за десятки
+// микросекунд, и со стандартными корзинами почти всё попало бы в первую.
 var latencyBuckets = []float64{
 	0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005,
 	0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5,
 }
 
-// Metrics owns a private registry. Nothing is registered globally, so creating
-// it twice (as tests do) does not panic with a duplicate registration.
+// Metrics держит собственный реестр. Глобально ничего не регистрируется, поэтому
+// второй экземпляр, как в тестах, не падает с паникой из-за повторной регистрации.
 type Metrics struct {
 	Registry *prometheus.Registry
 
@@ -32,8 +32,7 @@ type Metrics struct {
 	s3Ops        *prometheus.CounterVec
 }
 
-// New returns Metrics with the Go runtime and process collectors and the
-// service metrics registered.
+// New регистрирует метрики сервиса и стандартные коллекторы Go runtime и процесса.
 func New() *Metrics {
 	m := &Metrics{
 		Registry: prometheus.NewRegistry(),
@@ -71,21 +70,22 @@ func New() *Metrics {
 	return m
 }
 
-// Handler serves the registry in the Prometheus text format.
+// Handler отдаёт реестр в текстовом формате Prometheus.
 func (m *Metrics) Handler() http.Handler {
 	return promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{})
 }
 
-// Middleware counts every request that reaches next. It wraps the router
-// instead of using router.Use, which never sees the 404 and 405 handlers.
-// router is only used to find the route template for the label.
+// Middleware считает каждый запрос, дошедший до next. Он оборачивает
+// роутер, а не подключается через router.Use, потому что Use не видит
+// обработчики 404 и 405. router нужен только для шаблона маршрута в метке.
 func (m *Metrics) Middleware(router *mux.Router, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.inFlight.Inc()
 		defer m.inFlight.Dec()
 
 		start := time.Now()
-		// Resolved before next runs: handlers may rewrite the request.
+		// Маршрут определяется до вызова next, потому
+		// что обработчики могут изменить запрос.
 		route := routeLabel(router, r)
 		method := methodLabel(r.Method)
 		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
@@ -96,10 +96,10 @@ func (m *Metrics) Middleware(router *mux.Router, next http.Handler) http.Handler
 	})
 }
 
-// routeLabel returns the route template, which keeps the label cardinality
-// bounded (a raw path would create one series per id). The result of Match is
-// ignored: with NotFoundHandler set it is true even for a 404, so the outcome
-// is read from MatchErr.
+// routeLabel возвращает шаблон маршрута, чтобы число рядов метрики
+// оставалось ограниченным: с сырым путём на каждый id появился бы свой
+// ряд. Результат Match не используется, при заданном NotFoundHandler
+// он true даже для 404, поэтому исход читается из MatchErr.
 func routeLabel(router *mux.Router, r *http.Request) string {
 	var mm mux.RouteMatch
 	router.Match(r, &mm)
@@ -115,7 +115,7 @@ func routeLabel(router *mux.Router, r *http.Request) string {
 	return "unmatched"
 }
 
-// methodLabel folds unknown methods into OTHER to bound the cardinality.
+// methodLabel сводит незнакомые методы в OTHER, чтобы ограничить число рядов.
 func methodLabel(method string) string {
 	switch method {
 	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete:
@@ -124,7 +124,6 @@ func methodLabel(method string) string {
 	return "OTHER"
 }
 
-// statusRecorder remembers the status code written by the handler.
 type statusRecorder struct {
 	http.ResponseWriter
 	code        int
@@ -140,25 +139,26 @@ func (s *statusRecorder) WriteHeader(code int) {
 }
 
 func (s *statusRecorder) Write(p []byte) (int, error) {
-	// A Write without WriteHeader implies 200, which is the initial code.
+	// Write без WriteHeader означает 200, это и есть начальное значение code.
 	s.wroteHeader = true
 	return s.ResponseWriter.Write(p)
 }
 
-// Unwrap lets http.ResponseController reach the underlying writer.
+// Unwrap даёт http.ResponseController добраться до исходного writer.
 func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
-// RateLimited counts a request rejected by the rate limiter.
+// RateLimited учитывает запрос, отклонённый лимитером.
 func (m *Metrics) RateLimited() { m.rateLimited.Inc() }
 
-// WorkerEvent counts an event handled by a worker; result is ok, dropped or
-// panic. It satisfies the workers' observer interface without importing them.
+// WorkerEvent учитывает событие воркера, result принимает
+// значения ok, dropped или panic. Метод подходит под интерфейс
+// наблюдателя воркеров, и пакет services импортировать не нужно.
 func (m *Metrics) WorkerEvent(worker, result string) {
 	m.workerEvents.WithLabelValues(worker, result).Inc()
 }
 
-// RegisterQueueLength exposes the length of a worker queue, read on every
-// scrape. A second registration for the same worker returns an error.
+// RegisterQueueLength публикует длину очереди воркера, она читается при каждом
+// опросе Prometheus. Повторная регистрация того же воркера возвращает ошибку.
 func (m *Metrics) RegisterQueueLength(worker string, f func() int) error {
 	return m.Registry.Register(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name:        "worker_queue_length",
@@ -167,8 +167,8 @@ func (m *Metrics) RegisterQueueLength(worker string, f func() int) error {
 	}, func() float64 { return float64(f()) }))
 }
 
-// S3Op counts an object storage operation: op is put_audit, put_export or
-// ensure_bucket, result is ok or error.
+// S3Op учитывает операцию с объектным хранилищем. op принимает значения
+// put_audit, put_export или ensure_bucket, result это ok или error.
 func (m *Metrics) S3Op(op, result string) {
 	m.s3Ops.WithLabelValues(op, result).Inc()
 }

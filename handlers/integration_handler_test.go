@@ -23,7 +23,7 @@ import (
 
 var integrationDiscardLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-// integrationFakeStore is an in-memory services.ObjectStore.
+// integrationFakeStore это services.ObjectStore в памяти.
 type integrationFakeStore struct {
 	mu      sync.Mutex
 	putErr  error
@@ -55,11 +55,11 @@ func (f *integrationFakeStore) snapshot() map[string][]byte {
 	return out
 }
 
-// integrationFakeExporter is a handlers.Integration with scripted behavior.
+// integrationFakeExporter реализует handlers.Integration с заданным поведением.
 type integrationFakeExporter struct {
 	ready bool
 	err   error
-	// block makes ExportUsers wait for ctx cancellation.
+	// block заставляет ExportUsers ждать отмены ctx.
 	block bool
 	calls int
 }
@@ -95,7 +95,7 @@ func integrationDo(h http.Handler, method, path, body string) *httptest.Response
 	return rec
 }
 
-// integrationAssertUnavailable checks the 503 storage_unavailable response.
+// integrationAssertUnavailable проверяет ответ 503 storage_unavailable.
 func integrationAssertUnavailable(t *testing.T, rec *httptest.ResponseRecorder) {
 	t.Helper()
 	if rec.Code != http.StatusServiceUnavailable {

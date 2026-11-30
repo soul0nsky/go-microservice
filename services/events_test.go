@@ -18,8 +18,8 @@ import (
 	"go-microservice/models"
 )
 
-// eventsLogBuf collects JSON log lines; slog handlers write under their own
-// lock, but the test reads concurrently, so access is guarded here too.
+// eventsLogBuf собирает строки журнала в JSON. Обработчики slog пишут под своей
+// блокировкой, но тест читает параллельно, поэтому доступ защищён и здесь.
 type eventsLogBuf struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -37,7 +37,7 @@ func (b *eventsLogBuf) Raw() string {
 	return b.buf.String()
 }
 
-// Lines returns the parsed log records whose "msg" equals msg.
+// Lines возвращает разобранные записи журнала, у которых поле msg равно msg.
 func (b *eventsLogBuf) Lines(t *testing.T, msg string) []map[string]any {
 	t.Helper()
 	var out []map[string]any
@@ -61,12 +61,12 @@ func eventsTestLogger() (*slog.Logger, *eventsLogBuf) {
 	return slog.New(slog.NewJSONHandler(b, &slog.HandlerOptions{Level: slog.LevelDebug})), b
 }
 
-// eventsFakeSink records batches; err and block change its behaviour.
+// eventsFakeSink запоминает пачки, err и block меняют его поведение.
 type eventsFakeSink struct {
 	mu      sync.Mutex
 	batches [][][]byte
 	err     error
-	block   bool // wait for ctx instead of returning
+	block   bool // ждать ctx вместо возврата
 }
 
 func (s *eventsFakeSink) PutAuditBatch(ctx context.Context, lines [][]byte) (string, error) {
@@ -89,7 +89,7 @@ func (s *eventsFakeSink) Batches() [][][]byte {
 	return append([][][]byte(nil), s.batches...)
 }
 
-// eventsFakeObserver counts worker/result pairs.
+// eventsFakeObserver считает пары worker и result.
 type eventsFakeObserver struct {
 	mu sync.Mutex
 	n  map[string]int
@@ -119,7 +119,7 @@ func eventsShutdown(t *testing.T, d *Dispatcher) {
 	}
 }
 
-// eventsDecodeLines turns batch lines back into events.
+// eventsDecodeLines превращает строки пачки обратно в события.
 func eventsDecodeLines(t *testing.T, lines [][]byte) []Event {
 	t.Helper()
 	out := make([]Event, 0, len(lines))
@@ -294,7 +294,7 @@ func TestPublish_DropsWhenFull(t *testing.T) {
 	obs := &eventsFakeObserver{}
 	cfg := DefaultDispatcherConfig()
 	cfg.NotifyBuffer = 2
-	d := NewDispatcher(cfg, log, nil, obs) // not started: nothing consumes
+	d := NewDispatcher(cfg, log, nil, obs) // не запущен, очереди никто не читает
 
 	done := make(chan struct{})
 	go func() {

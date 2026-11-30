@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Smoke checks for the users API: `smoke.sh crud` or `smoke.sh negative`.
-# Exit code 0 when every status matches the expected one, 1 otherwise.
+# Проверки API пользователей: `smoke.sh crud` или `smoke.sh negative`.
+# Код выхода 0, если каждый статус совпал с ожидаемым, иначе 1.
 set -euo pipefail
 
 BASE_URL=${BASE_URL:-http://localhost:8080}
@@ -15,7 +15,7 @@ fail=0
 code=""
 
 # call METHOD PATH EXPECTED_STATUS NOTE [BODY] [CONTENT_TYPE]
-# Prints one line and sets $code to the response status.
+# Печатает одну строку и кладёт статус ответа в $code.
 call() {
   local method=$1 path=$2 want=$3 note=$4 body=${5-} ctype=${6-application/json}
   local args=(-s -o "$tmp" -D "$hdr" -w '%{http_code}' -X "$method")
@@ -26,7 +26,7 @@ call() {
   report "$method" "$path" "$want" "$note"
 }
 
-# callfile METHOD PATH EXPECTED_STATUS NOTE FILE: body is read from a file.
+# callfile METHOD PATH EXPECTED_STATUS NOTE FILE: тело читается из файла.
 callfile() {
   local method=$1 path=$2 want=$3 note=$4 file=$5
   code=$(curl -s -o "$tmp" -D "$hdr" -w '%{http_code}' -X "$method" \
@@ -71,7 +71,7 @@ negative() {
   call GET /api/users/0 400 "id is zero"
   call GET /api/users/999999 404 "no such user"
   call PATCH /api/users/1 405 "method not allowed"
-  # A valid JSON prefix, so the size cap triggers and not the decoder.
+  # Начало валидного JSON, чтобы сработал предел размера, а не декодер.
   printf '{"name":"' >"$big"
   head -c 1100000 /dev/zero | tr '\0' 'a' >>"$big"
   printf '","email":"a@b.io"}' >>"$big"

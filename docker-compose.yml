@@ -9,7 +9,7 @@ services:
       - "9001:9001"
     volumes:
       - minio-data:/data
-    # healthcheck comes from the image (wget /minio/health/live)
+    # healthcheck задан в образе (wget /minio/health/live)
 
   app:
     build: .
@@ -30,12 +30,12 @@ services:
       - "8080:8080"
     ulimits:
       nofile: 65536
-    # Longer than SHUTDOWN_TIMEOUT, otherwise Docker kills the process mid-drain.
+    # Дольше SHUTDOWN_TIMEOUT, иначе Docker убьёт процесс, пока воркеры дочитывают очереди.
     stop_grace_period: 15s
     depends_on:
       minio:
         condition: service_healthy
-    # healthcheck comes from the image (wget /healthz)
+    # healthcheck задан в образе (wget /healthz)
 
   prometheus:
     image: prom/prometheus:v3.16.0
@@ -52,9 +52,9 @@ services:
       app:
         condition: service_healthy
 
-  # Load generator, started on demand:
+  # Генератор нагрузки, запускается по требованию:
   #   docker compose run --rm wrk wrk -t12 -c500 -d60s http://localhost:8080/api/users
-  # It shares the app's network namespace, so localhost is the service itself.
+  # Он делит сетевое пространство имён с app, поэтому localhost здесь и есть сервис.
   wrk:
     build: deploy/wrk
     profiles: ["load"]

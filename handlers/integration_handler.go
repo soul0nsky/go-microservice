@@ -12,8 +12,8 @@ import (
 	"go-microservice/utils"
 )
 
-// exportTimeout bounds one export. The storage client retries network errors
-// on its own, so without a deadline a dead S3 would hang the request.
+// exportTimeout ограничивает одну выгрузку. Клиент хранилища сам повторяет
+// запрос при сетевой ошибке, и без срока недоступный S3 подвесил бы запрос.
 const exportTimeout = 5 * time.Second
 
 type integrationHandler struct {
@@ -24,7 +24,7 @@ type integrationHandler struct {
 	timeout time.Duration
 }
 
-// exportBody is the 201 response of the export endpoint.
+// exportBody это тело ответа 201 на выгрузку.
 type exportBody struct {
 	Bucket string `json:"bucket"`
 	Key    string `json:"key"`
@@ -40,8 +40,8 @@ func registerIntegrationRoutes(r *mux.Router, d Deps) {
 	r.HandleFunc("/api/users/export", h.export).Methods(http.MethodPost)
 }
 
-// export writes a snapshot of all users to object storage. The request body
-// and Content-Type are ignored on purpose.
+// export сохраняет снимок всех пользователей в объектное
+// хранилище. Тело запроса и Content-Type намеренно не читаются.
 func (h *integrationHandler) export(w http.ResponseWriter, r *http.Request) {
 	if h.integ == nil || !h.integ.Ready() {
 		h.unavailable(w, r)
@@ -65,8 +65,8 @@ func (h *integrationHandler) export(w http.ResponseWriter, r *http.Request) {
 		h.unavailable(w, r)
 		return
 	}
-	// No UserID: an export has no single user, and user_id=0 in the audit log
-	// would look like a bug.
+	// UserID не заполняется. У выгрузки нет одного пользователя,
+	// а user_id=0 в журнале аудита выглядел бы как ошибка.
 	h.events.Publish(services.Event{
 		Kind:      services.KindExport,
 		Action:    services.ActionExport,

@@ -102,7 +102,7 @@ func TestLimiter_Returns429WithRetryAfter(t *testing.T) {
 			t.Fatalf("%s: unexpected body %s", m, rec.Body)
 		}
 	}
-	// PATCH has no route and is not limited.
+	// У PATCH нет маршрута, и лимит на него не действует.
 	if got := limiterStatus(h, http.MethodPatch, "/api/users/1"); got != http.StatusCreated {
 		t.Fatalf("PATCH: status %d, want pass-through", got)
 	}

@@ -1,6 +1,7 @@
 #!/bin/sh
-# Tops the in-memory store up to SEED_N users (default 10) via the public API.
-# More users make GET /api/users slower, so the script refuses to go above N.
+# Доводит число пользователей в памяти до SEED_N (по умолчанию 10) через публичный API.
+# Чем больше пользователей, тем медленнее GET /api/users, поэтому при числе больше N
+# скрипт завершается с ошибкой.
 set -eu
 BASE="${BASE_URL:-http://localhost:8080}"
 N="${SEED_N:-10}"

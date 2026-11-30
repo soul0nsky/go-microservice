@@ -6,7 +6,7 @@ import (
 	"go-microservice/utils"
 )
 
-// API error codes.
+// Коды ошибок API, клиент получает их в поле error.code.
 const (
 	CodeInvalidJSON        = "invalid_json"
 	CodeValidationFailed   = "validation_failed"

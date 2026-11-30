@@ -128,7 +128,7 @@ func TestDeleteUser_Returns204(t *testing.T) {
 }
 
 func TestBadRequests(t *testing.T) {
-	// A valid JSON prefix, so the 413 comes from the size cap and not from the decoder.
+	// Начало валидного JSON, чтобы 413 вернул предел размера, а не декодер.
 	big := `{"name":"` + strings.Repeat("a", 1_100_000) + `","email":"a@b.io"}`
 	cases := []struct {
 		name, method, path, body string
@@ -178,7 +178,8 @@ func TestBadRequests(t *testing.T) {
 
 func TestCreateUser_NoContentTypeAndBodyID(t *testing.T) {
 	h := userNewTestServer(t)
-	// httptest.NewRequest sets no Content-Type, like a bare `curl -d` minus the form header.
+	// httptest.NewRequest не ставит Content-Type, как
+	// `curl -d`, только без заголовка формы.
 	rec := userDo(h, http.MethodPost, "/api/users", `{"id":99,"name":"Ivan","email":"ivan@example.com"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
@@ -187,7 +188,7 @@ func TestCreateUser_NoContentTypeAndBodyID(t *testing.T) {
 	if u.ID == 99 || u.ID != 1 {
 		t.Fatalf("id %d, want server-assigned 1", u.ID)
 	}
-	// PUT with the body of a GET response, id included.
+	// PUT с телом из ответа GET, вместе с id.
 	got := userDo(h, http.MethodGet, "/api/users/1", "")
 	req := httptest.NewRequest(http.MethodPut, "/api/users/1", strings.NewReader(got.Body.String()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

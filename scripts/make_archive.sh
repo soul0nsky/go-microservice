@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds the submission zip: files tracked by git at HEAD plus the report.
-# Usage: scripts/make_archive.sh <out.zip> <report.docx> [report.pdf]
+# Собирает zip для сдачи: файлы из git на HEAD и отчёт.
+# Запуск: scripts/make_archive.sh <out.zip> <report.docx> [report.pdf]
+# Вторым аргументом подходит и PDF, файл просто копируется.
 set -euo pipefail
 out=${1:?usage: make_archive.sh <out.zip> <report.docx> [report.pdf]}
 docx=${2:?usage: make_archive.sh <out.zip> <report.docx> [report.pdf]}
@@ -17,7 +18,7 @@ mkdir "$stage/go-microservice"
 git archive HEAD | tar -x -C "$stage/go-microservice"
 cp "$docx" "$stage/"
 [ -n "$pdf" ] && cp "$pdf" "$stage/"
-# Nothing secret, vendored or compiled may slip in.
+# В архив не должны попасть секреты, vendor и бинарники.
 bad=$(cd "$stage" && find . \( -name .env -o -name vendor -o -name .git -o -name .DS_Store -o -name __MACOSX \) -print)
 if [ -n "$bad" ]; then echo "forbidden entries: $bad" >&2; exit 1; fi
 bins=$(find "$stage" -type f -exec file {} + | grep -E 'ELF|Mach-O' || true)

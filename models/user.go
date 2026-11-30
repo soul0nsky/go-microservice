@@ -11,22 +11,20 @@ const (
 	maxEmailBytes = 254
 )
 
-// User is a stored user.
 type User struct {
 	ID    int64  `json:"id"`
 	Name  string `json:"name"`
 	Email string `json:"email"`
 }
 
-// UserInput is the request body for creating or replacing a user. The id is
-// accepted so a client may send it back, but the server decides what it means.
+// UserInput это тело запроса на создание или замену пользователя. id принимается,
+// чтобы клиент мог прислать его обратно, но что он значит, решает сервер.
 type UserInput struct {
 	ID    int64  `json:"id,omitempty"`
 	Name  string `json:"name"`
 	Email string `json:"email"`
 }
 
-// ValidationError names the field that failed validation and why.
 type ValidationError struct {
 	Field  string
 	Reason string
@@ -34,8 +32,8 @@ type ValidationError struct {
 
 func (e *ValidationError) Error() string { return e.Field + ": " + e.Reason }
 
-// Validate checks name and email. The id is not checked here: its meaning
-// depends on the operation and is decided by the handler.
+// Validate проверяет имя и email. id здесь не проверяется,
+// его смысл зависит от операции, и решает обработчик.
 func (in UserInput) Validate() error {
 	name := strings.TrimSpace(in.Name)
 	if n := utf8.RuneCountInString(name); n < 1 || n > maxNameRunes {
@@ -45,16 +43,16 @@ func (in UserInput) Validate() error {
 		return &ValidationError{Field: "email", Reason: "too long"}
 	}
 	addr, err := mail.ParseAddress(in.Email)
-	// Comparing with the input rejects "Bob <bob@x.io>" and surrounding spaces,
-	// which ParseAddress accepts.
+	// Сравнение с исходной строкой отсекает `Bob <bob@x.io>`
+	// и пробелы по краям, которые ParseAddress принимает.
 	if err != nil || addr.Address != in.Email {
 		return &ValidationError{Field: "email", Reason: "invalid address"}
 	}
 	return nil
 }
 
-// Normalized returns the input as it should be stored: the name is trimmed
-// and the id is dropped, because the server assigns ids.
+// Normalized возвращает вход в том виде, в каком он хранится: имя
+// без пробелов по краям и без id, потому что id назначает сервер.
 func (in UserInput) Normalized() UserInput {
 	return UserInput{Name: strings.TrimSpace(in.Name), Email: in.Email}
 }

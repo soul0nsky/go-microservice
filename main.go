@@ -19,7 +19,8 @@ import (
 func main() {
 	cfg, err := utils.LoadConfig(os.Getenv)
 	if err != nil {
-		// The logger needs the level from the config, so use the default one here.
+		// Уровень журнала берётся из конфигурации, а она не
+		// прочиталась, поэтому здесь логгер с уровнем info.
 		utils.NewLogger("info", os.Stderr).Error("invalid configuration", "error", err)
 		os.Exit(2)
 	}
@@ -28,8 +29,8 @@ func main() {
 
 	m := metrics.New()
 
-	// Cancelled by SIGINT/SIGTERM; also stops the bucket retry loop if MinIO
-	// never comes up.
+	// Контекст отменяется по SIGINT и SIGTERM. Он же останавливает
+	// цикл создания бакета, если MinIO так и не поднялся.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -38,8 +39,8 @@ func main() {
 		log.Error("object storage client", "endpoint", cfg.S3Endpoint, "error", err)
 		os.Exit(1)
 	}
-	// disp is created below; the callback only runs after Start, so the
-	// closure sees the assigned value.
+	// disp создаётся ниже. Колбэк срабатывает только после Start,
+	// и к этому моменту замыкание уже видит присвоенное значение.
 	var disp *services.Dispatcher
 	integ := services.NewIntegrationService(store, cfg.S3Bucket, log,
 		services.WithObserve(m.S3Op),
@@ -74,12 +75,13 @@ func main() {
 	router := handlers.NewRouter(handlers.Deps{Users: users, Events: disp, Integration: integ, Log: log})
 	router.Handle("/metrics", m.Handler()).Methods(http.MethodGet)
 
-	// Only writes are rate limited: a global limit on GET would turn most of a
-	// 500-connection load test into 429 responses.
+	// Лимит стоит только на запись. Общий лимит на GET превратил
+	// бы почти весь тест на 500 соединений в ответы 429.
 	lim := utils.NewWritesLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst, time.Now)
 	lim.OnLimited = m.RateLimited
 
-	// recover -> metrics -> limiter -> router: metrics see 404, 405 and 429 too.
+	// Порядок снаружи внутрь: recover, metrics, limiter,
+	// router, поэтому метрики видят и 404, 405, 429.
 	handler := utils.Recover(log, func(r *http.Request, v any, stack []byte) {
 		disp.Publish(services.Event{
 			Kind:      services.KindError,
@@ -114,9 +116,8 @@ func main() {
 	}
 
 	log.Info("shutdown started")
-	// One deadline for the whole shutdown: it must fit in the container's
-	// stop_grace_period, so later steps share this context instead of
-	// starting their own timers.
+	// Один срок на всё завершение. Он должен уложиться в stop_grace_period контейнера,
+	// поэтому следующие шаги получают этот же контекст, а не заводят свои таймеры.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {

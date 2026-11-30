@@ -12,16 +12,16 @@ import (
 	"go-microservice/services"
 )
 
-// Integration is the object-storage side of the API as the handlers see it.
-// It is declared here, next to its consumer, so handlers do not depend on the
-// concrete service.
+// Integration описывает объектное хранилище так, как его видят
+// обработчики. Интерфейс объявлен здесь, рядом с потребителем,
+// чтобы handlers не зависели от конкретного сервиса.
 type Integration interface {
 	ExportUsers(ctx context.Context, users []models.User) (key string, err error)
 	Ready() bool
 	Bucket() string
 }
 
-// Deps carries everything the handlers need; there are no globals.
+// Deps передаёт обработчикам все зависимости, глобальных переменных в пакете нет.
 type Deps struct {
 	Users       *services.UserService
 	Events      *services.Dispatcher
@@ -29,7 +29,8 @@ type Deps struct {
 	Log         *slog.Logger
 }
 
-// readyBody is a struct rather than a map so the key order is stable.
+// readyBody сделан структурой, чтобы status шёл первым:
+// ключи map пакет encoding/json сортирует по алфавиту.
 type readyBody struct {
 	Status string `json:"status"`
 	S3     string `json:"s3"`
@@ -37,7 +38,7 @@ type readyBody struct {
 
 var allowedMethods = []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete}
 
-// NewRouter builds the API router.
+// NewRouter собирает роутер API.
 func NewRouter(d Deps) *mux.Router {
 	r := mux.NewRouter()
 
@@ -53,8 +54,8 @@ func NewRouter(d Deps) *mux.Router {
 		writeJSON(w, http.StatusOK, readyBody{Status: "ready", S3: s3})
 	}).Methods(http.MethodGet)
 
-	// The export route must be registered before /api/users/{id}, otherwise
-	// "export" would be taken for an id.
+	// Маршрут export регистрируется до /api/users/{id},
+	// иначе слово export попадёт в {id}.
 	registerIntegrationRoutes(r, d)
 	registerUserRoutes(r, d)
 
@@ -70,10 +71,10 @@ func NewRouter(d Deps) *mux.Router {
 	return r
 }
 
-// allowHeader lists the methods that would match the request's path. With
-// NotFoundHandler and MethodNotAllowedHandler set, mux.Router.Match returns
-// true even for 404 and 405, so the result is judged by RouteMatch.MatchErr
-// and Route instead of the boolean.
+// allowHeader перечисляет методы, которые подошли бы к пути запроса. При
+// заданных NotFoundHandler и MethodNotAllowedHandler mux.Router.Match
+// возвращает true и для 404, и для 405, поэтому результат определяется
+// по RouteMatch.MatchErr и Route, а не по возвращённому bool.
 func allowHeader(r *mux.Router, req *http.Request) string {
 	var allowed []string
 	for _, method := range allowedMethods {

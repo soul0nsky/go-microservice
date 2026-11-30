@@ -7,11 +7,11 @@ import (
 )
 
 func TestUserInput_Validate(t *testing.T) {
-	longEmail := strings.Repeat("a", 245) + "@example.com" // 257 bytes
+	longEmail := strings.Repeat("a", 245) + "@example.com" // 257 байт
 	cases := []struct {
 		name      string
 		in        UserInput
-		wantField string // empty means valid
+		wantField string // пусто, если вход валиден
 	}{
 		{"ok", UserInput{Name: "Ivan", Email: "ivan@example.com"}, ""},
 		{"blank name", UserInput{Name: "   ", Email: "ivan@example.com"}, "name"},

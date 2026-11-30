@@ -8,23 +8,24 @@ import (
 	"go-microservice/models"
 )
 
-// ErrNotFound is returned when no user has the requested id.
+// ErrNotFound возвращается, когда пользователя с таким id нет.
 var ErrNotFound = errors.New("user not found")
 
-// UserService stores users in memory. All methods are safe for concurrent use.
+// UserService хранит пользователей в памяти. Все
+// методы безопасны для конкурентного вызова.
 type UserService struct {
 	mu     sync.RWMutex
 	users  map[int64]models.User
 	nextID int64
 }
 
-// NewUserService returns an empty UserService; the first id is 1.
+// NewUserService возвращает пустое хранилище, первый id равен 1.
 func NewUserService() *UserService {
 	return &UserService{users: make(map[int64]models.User), nextID: 1}
 }
 
-// List returns all users ordered by id. The result is never nil, so it is
-// encoded as [] rather than null.
+// List возвращает всех пользователей по возрастанию id. Результат
+// никогда не nil, поэтому в JSON он кодируется как [], а не null.
 func (s *UserService) List() []models.User {
 	s.mu.RLock()
 	out := make([]models.User, 0, len(s.users))
@@ -32,12 +33,11 @@ func (s *UserService) List() []models.User {
 		out = append(out, u)
 	}
 	s.mu.RUnlock()
-	// Sorting a private copy keeps it outside the lock.
+	// Срез принадлежит только этому вызову, поэтому сортировка идёт вне блокировки.
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
-// Get returns the user with the given id.
 func (s *UserService) Get(id int64) (models.User, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -48,7 +48,7 @@ func (s *UserService) Get(id int64) (models.User, error) {
 	return u, nil
 }
 
-// Create stores a new user under a freshly assigned id. in.ID is ignored.
+// Create сохраняет пользователя под новым id, in.ID игнорируется.
 func (s *UserService) Create(in models.UserInput) models.User {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -58,7 +58,7 @@ func (s *UserService) Create(in models.UserInput) models.User {
 	return u
 }
 
-// Update replaces name and email of an existing user.
+// Update заменяет имя и email существующего пользователя.
 func (s *UserService) Update(id int64, in models.UserInput) (models.User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -70,7 +70,7 @@ func (s *UserService) Update(id int64, in models.UserInput) (models.User, error)
 	return u, nil
 }
 
-// Delete removes a user and returns it, so the caller can still use its email.
+// Delete удаляет пользователя и возвращает его, чтобы вызывающий мог взять email.
 func (s *UserService) Delete(id int64) (models.User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Config holds the service settings read from the environment.
+// Config хранит настройки сервиса из переменных окружения.
 type Config struct {
 	HTTPAddr           string
 	RateLimitRPS       float64
@@ -23,9 +23,9 @@ type Config struct {
 	ShutdownTimeout    time.Duration
 }
 
-// LoadConfig builds a Config from getenv. Empty variables fall back to defaults,
-// so the service starts without any .env file. A malformed value is an error
-// that names the variable, so a typo fails at startup instead of being ignored.
+// LoadConfig собирает Config через getenv. Пустая переменная заменяется значением по
+// умолчанию, поэтому сервис стартует без файла .env. Неверное значение даёт ошибку с
+// именем переменной, и опечатка останавливает запуск, а не проходит незамеченной.
 func LoadConfig(getenv func(string) string) (Config, error) {
 	c := Config{
 		HTTPAddr:           str(getenv, "HTTP_ADDR", ":8080"),
@@ -69,8 +69,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	return c, nil
 }
 
-// LogValue implements slog.LogValuer and leaves the S3 credentials out, so
-// logging the whole Config at startup cannot leak them.
+// LogValue реализует slog.LogValuer и не включает ключи S3, поэтому
+// запись всего Config в журнал при старте их не раскрывает.
 func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("http_addr", c.HTTPAddr),

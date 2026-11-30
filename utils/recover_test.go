@@ -76,7 +76,7 @@ func TestRecover_RequestIDPropagated(t *testing.T) {
 		t.Fatalf("body %s", rec.Body)
 	}
 
-	// Without a header ids are generated and differ between requests.
+	// Без заголовка id генерируются и различаются между запросами.
 	rec1, rec2 := httptest.NewRecorder(), httptest.NewRecorder()
 	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/", nil))
 	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/", nil))
@@ -85,7 +85,7 @@ func TestRecover_RequestIDPropagated(t *testing.T) {
 		t.Fatalf("generated ids %q %q", id1, id2)
 	}
 
-	// An unusable incoming id is replaced.
+	// Негодный входящий id заменяется.
 	req = httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("X-Request-ID", strings.Repeat("a", 65))
 	rec = httptest.NewRecorder()

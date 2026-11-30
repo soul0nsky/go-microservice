@@ -12,30 +12,30 @@ import (
 	"sync/atomic"
 )
 
-// Error codes shared by utils and handlers.
+// Коды ошибок, общие для utils и handlers.
 const (
 	CodeInternal    = "internal"
 	CodeRateLimited = "rate_limited"
 )
 
-// PanicHook is called after a panic was recovered and logged.
+// PanicHook вызывается после того, как паника перехвачена и записана в журнал.
 type PanicHook func(r *http.Request, v any, stack []byte)
 
 type ctxKey struct{}
 
-// RequestID returns the request id stored by Recover, or "" outside of it.
+// RequestID возвращает id запроса, сохранённый Recover, а вне Recover пустую строку.
 func RequestID(ctx context.Context) string {
 	id, _ := ctx.Value(ctxKey{}).(string)
 	return id
 }
 
-// Recover is the outermost middleware. It assigns a request id, then turns a
-// panic in any inner handler into a logged 500 response instead of a dropped
-// connection. It wraps the router rather than using router.Use, because Use
-// does not see the 404 and 405 handlers.
+// Recover это самый внешний middleware. Он назначает id запроса и превращает
+// панику во внутреннем обработчике в ответ 500 с записью в журнале, а не в
+// оборванное соединение. Он оборачивает роутер, а не подключается через
+// router.Use, потому что Use не видит обработчики 404 и 405.
 func Recover(log *slog.Logger, hook PanicHook) func(http.Handler) http.Handler {
-	// The random prefix is drawn once per process; per-request crypto/rand
-	// would sit on the hot path of every GET.
+	// Случайный префикс берётся один раз на процесс. crypto/rand
+	// на каждый запрос попал бы на горячий путь каждого GET.
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	prefix := hex.EncodeToString(b[:])
@@ -57,7 +57,7 @@ func Recover(log *slog.Logger, hook PanicHook) func(http.Handler) http.Handler {
 					return
 				}
 				if v == http.ErrAbortHandler {
-					// net/http uses this value to abort a response on purpose.
+					// net/http использует это значение, чтобы намеренно оборвать ответ.
 					panic(v)
 				}
 				stack := debug.Stack()
@@ -71,7 +71,7 @@ func Recover(log *slog.Logger, hook PanicHook) func(http.Handler) http.Handler {
 					hook(r, v, stack)
 				}
 				if rw.wrote {
-					// Status line is already on the wire; only the log can help.
+					// Строка статуса уже отправлена, остаётся только журнал.
 					return
 				}
 				WriteError(w, r, http.StatusInternalServerError, CodeInternal, "internal server error")
@@ -93,7 +93,7 @@ func validRequestID(s string) bool {
 	return true
 }
 
-// headerTracker records whether the response has been started.
+// headerTracker запоминает, начат ли ответ.
 type headerTracker struct {
 	http.ResponseWriter
 	wrote bool
@@ -109,10 +109,9 @@ func (h *headerTracker) Write(p []byte) (int, error) {
 	return h.ResponseWriter.Write(p)
 }
 
-// Unwrap lets http.ResponseController reach the underlying writer.
+// Unwrap даёт http.ResponseController добраться до исходного writer.
 func (h *headerTracker) Unwrap() http.ResponseWriter { return h.ResponseWriter }
 
-// WriteJSON writes v as a JSON response with the given status.
 func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -129,7 +128,7 @@ type errorDetail struct {
 	RequestID string `json:"request_id"`
 }
 
-// WriteError writes the common error body:
+// WriteError пишет общее тело ошибки:
 // {"error":{"code","message","request_id"}}.
 func WriteError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
 	WriteJSON(w, status, errorBody{Error: errorDetail{

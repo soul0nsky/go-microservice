@@ -5,8 +5,8 @@ import (
 	"log/slog"
 )
 
-// NewLogger returns a JSON slog logger writing to w. An unknown level falls
-// back to info.
+// NewLogger возвращает JSON-логгер slog, который пишет
+// в w. Неизвестный уровень заменяется на info.
 func NewLogger(level string, w io.Writer) *slog.Logger {
 	var l slog.Level
 	switch level {

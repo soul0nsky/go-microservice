@@ -10,15 +10,14 @@ import (
 	"time"
 )
 
-// Event kinds.
 const (
 	KindUser   = "user"
 	KindExport = "export"
 	KindError  = "error"
 )
 
-// Event actions. For KindError the action is an API error code or an S3
-// operation name instead.
+// Действия событий. У KindError в Action вместо них
+// лежит код ошибки API или имя операции S3.
 const (
 	ActionCreate = "CREATE"
 	ActionUpdate = "UPDATE"
@@ -26,25 +25,24 @@ const (
 	ActionExport = "EXPORT"
 )
 
-// Worker names, also used as metric labels.
+// Имена воркеров, они же значения метки worker в метриках.
 const (
 	WorkerAudit  = "audit"
 	WorkerNotify = "notify"
 	WorkerErrors = "errors"
 )
 
-// Results reported to an Observer.
 const (
 	resultOK      = "ok"
 	resultDropped = "dropped"
 	resultPanic   = "panic"
 )
 
-// plannedFlushTimeout bounds a timer- or size-triggered audit flush; the final
-// flush uses the shutdown context instead.
+// plannedFlushTimeout ограничивает плановую отправку пачки аудита, по таймеру или
+// по размеру. Последняя отправка при остановке идёт под контекстом завершения.
 const plannedFlushTimeout = 10 * time.Second
 
-// Event is one record passed from handlers to the background workers.
+// Event это одна запись, которую обработчики передают фоновым воркерам.
 type Event struct {
 	Kind      string    `json:"kind"`
 	Action    string    `json:"action"`
@@ -58,19 +56,19 @@ type Event struct {
 	At        time.Time `json:"at"`
 }
 
-// AuditSink stores a batch of audit events. Each line is one JSON-encoded
-// Event without a trailing newline. Retries are the sink's business: the
-// dispatcher reports a returned error as a lost batch.
+// AuditSink сохраняет пачку событий аудита. Каждая строка это одно
+// Event в JSON без перевода строки в конце. Повторы делает сам
+// приёмник, а диспетчер считает возвращённую ошибку потерей пачки.
 type AuditSink interface {
 	PutAuditBatch(ctx context.Context, lines [][]byte) (key string, err error)
 }
 
-// Observer receives worker counters; result is "ok", "dropped" or "panic".
+// Observer получает счётчики воркеров, result принимает значения ok, dropped или panic.
 type Observer interface {
 	WorkerEvent(worker, result string)
 }
 
-// DispatcherConfig sizes the worker queues and the audit batches.
+// DispatcherConfig задаёт размеры очередей воркеров и пачек аудита.
 type DispatcherConfig struct {
 	AuditBuffer   int
 	NotifyBuffer  int
@@ -79,7 +77,8 @@ type DispatcherConfig struct {
 	FlushInterval time.Duration
 }
 
-// DefaultDispatcherConfig returns the production sizes.
+// DefaultDispatcherConfig возвращает рабочие размеры,
+// ими же заменяются неположительные значения.
 func DefaultDispatcherConfig() DispatcherConfig {
 	return DispatcherConfig{
 		AuditBuffer:   4096,
@@ -90,8 +89,8 @@ func DefaultDispatcherConfig() DispatcherConfig {
 	}
 }
 
-// withDefaults replaces non-positive values: a zero buffer would drop every
-// event, and a non-positive interval would panic time.NewTicker.
+// withDefaults заменяет неположительные значения. С нулевым буфером терялось бы
+// каждое событие, а неположительный интервал вызвал бы панику в time.NewTicker.
 func (c DispatcherConfig) withDefaults() DispatcherConfig {
 	def := DefaultDispatcherConfig()
 	if c.AuditBuffer <= 0 {
@@ -116,8 +115,8 @@ type noopObserver struct{}
 
 func (noopObserver) WorkerEvent(string, string) {}
 
-// Dispatcher fans events out to three fixed background workers: audit,
-// notifications and errors. Handlers never wait for a worker.
+// Dispatcher раздаёт события трём постоянным фоновым воркерам: аудиту,
+// уведомлениям и ошибкам. Обработчики воркеры никогда не ждут.
 type Dispatcher struct {
 	cfg  DispatcherConfig
 	log  *slog.Logger
@@ -128,23 +127,24 @@ type Dispatcher struct {
 	notifyCh chan Event
 	errorsCh chan Event
 
-	// mu orders Publish against Shutdown: sending on a closed channel panics,
-	// so channels are closed only while no Publish holds the read lock.
+	// mu упорядочивает Publish и Shutdown. Отправка в закрытый
+	// канал вызывает панику, поэтому каналы закрываются только
+	// тогда, когда ни один Publish не держит блокировку на чтение.
 	mu       sync.RWMutex
 	closed   bool
 	started  bool
-	stopCtx  context.Context // set before the channels are closed
+	stopCtx  context.Context // задаётся до закрытия каналов
 	wg       sync.WaitGroup
 	dropped  atomic.Uint64
 	errMu    sync.Mutex
 	errCount map[int]uint64
 
-	// beforeHandle is a test hook run inside the recover scope of each event.
+	// beforeHandle это хук для тестов, он выполняется внутри recover для каждого события.
 	beforeHandle func(worker string, ev Event)
 }
 
-// NewDispatcher creates the queues. Events published before Start wait in the
-// buffers. sink and obs may be nil.
+// NewDispatcher создаёт очереди. События, опубликованные
+// до Start, ждут в буферах. sink и obs могут быть nil.
 func NewDispatcher(cfg DispatcherConfig, log *slog.Logger, sink AuditSink, obs Observer) *Dispatcher {
 	cfg = cfg.withDefaults()
 	if log == nil {
@@ -165,7 +165,7 @@ func NewDispatcher(cfg DispatcherConfig, log *slog.Logger, sink AuditSink, obs O
 	}
 }
 
-// Start launches the workers. Calling it again, or after Shutdown, does nothing.
+// Start запускает воркеры. Повторный вызов и вызов после Shutdown ничего не делают.
 func (d *Dispatcher) Start() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -180,8 +180,9 @@ func (d *Dispatcher) Start() {
 	d.log.Info("dispatcher started")
 }
 
-// Publish queues ev without blocking. It is safe to call on a nil Dispatcher
-// and after Shutdown; an event that cannot be queued is counted as dropped.
+// Publish ставит ev в очередь без блокировки. Его можно
+// вызывать на nil Dispatcher и после Shutdown. Событие, которое
+// не удалось поставить в очередь, учитывается как dropped.
 func (d *Dispatcher) Publish(ev Event) {
 	if d == nil {
 		return
@@ -202,8 +203,8 @@ func (d *Dispatcher) Publish(ev Event) {
 	case KindExport:
 		targets[0], n = WorkerAudit, 1
 	default:
-		// KindError and anything unknown: better a surplus error line than a
-		// silently lost event.
+		// KindError и любой неизвестный вид. Лишняя строка
+		// в журнале ошибок лучше молча потерянного события.
 		targets[0], n = WorkerErrors, 1
 	}
 	for _, w := range targets[:n] {
@@ -211,7 +212,7 @@ func (d *Dispatcher) Publish(ev Event) {
 	}
 }
 
-// send must be called with d.mu held for reading.
+// send вызывается только под d.mu на чтение.
 func (d *Dispatcher) send(worker string, ev Event) {
 	if d.closed {
 		d.drop(worker)
@@ -241,8 +242,7 @@ func (d *Dispatcher) queue(worker string) chan Event {
 	return nil
 }
 
-// QueueLen returns the number of events waiting for a worker, 0 for an
-// unknown worker.
+// QueueLen возвращает число событий в очереди воркера, для неизвестного воркера 0.
 func (d *Dispatcher) QueueLen(worker string) int {
 	if d == nil {
 		return 0
@@ -253,7 +253,7 @@ func (d *Dispatcher) QueueLen(worker string) int {
 	return 0
 }
 
-// ErrorCounts returns a snapshot of error events seen so far, by code.
+// ErrorCounts возвращает копию счётчиков событий-ошибок по кодам.
 func (d *Dispatcher) ErrorCounts() map[int]uint64 {
 	d.errMu.Lock()
 	defer d.errMu.Unlock()
@@ -264,9 +264,9 @@ func (d *Dispatcher) ErrorCounts() map[int]uint64 {
 	return out
 }
 
-// Shutdown stops accepting events, lets the workers drain their queues and
-// waits for them or for ctx. The audit worker sends its last batch under ctx,
-// so the caller's deadline bounds the whole drain. It is safe to call twice.
+// Shutdown перестаёт принимать события, даёт воркерам дочитать очереди и ждёт
+// их или ctx. Последнюю пачку аудит отправляет под ctx, поэтому срок
+// вызывающего ограничивает всё завершение. Повторный вызов безопасен.
 func (d *Dispatcher) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -298,9 +298,9 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 	}
 }
 
-// guard runs fn and turns a panic into a log line and a "panic" counter, so
-// one bad event cannot kill a worker (a panic in a goroutine would take the
-// whole process down). It reports whether fn returned normally.
+// guard выполняет fn и превращает панику в строку журнала и счётчик panic,
+// чтобы одно плохое событие не убило воркер, ведь паника в горутине роняет
+// весь процесс. Возвращает true, если fn завершилась штатно.
 func (d *Dispatcher) guard(worker string, fn func()) (ok bool) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -314,7 +314,7 @@ func (d *Dispatcher) guard(worker string, fn func()) (ok bool) {
 	return true
 }
 
-// safe handles one event under guard and counts it as ok on success.
+// safe обрабатывает одно событие под guard и при успехе учитывает его как ok.
 func (d *Dispatcher) safe(worker string, ev Event, fn func()) {
 	okRun := d.guard(worker, func() {
 		if d.beforeHandle != nil {
@@ -348,8 +348,8 @@ func (d *Dispatcher) runErrors() {
 			d.errCount[ev.Code]++
 			d.errMu.Unlock()
 
-			// Only 4xx is a warning; 5xx, panics and S3 failures (no HTTP
-			// status, code 0) are errors.
+			// Предупреждение только для 4xx. 5xx, паники и сбои S3
+			// (у них нет HTTP-статуса, code 0) пишутся как ошибки.
 			level := slog.LevelError
 			if ev.Code >= 400 && ev.Code < 500 {
 				level = slog.LevelWarn
@@ -373,13 +373,14 @@ func (d *Dispatcher) runAudit() {
 		select {
 		case ev, ok := <-d.auditCh:
 			if !ok {
-				// stopCtx was set before the channel was closed.
+				// stopCtx задан до закрытия канала.
 				d.flush(d.stopCtx, batch)
 				return
 			}
 			d.safe(WorkerAudit, ev, func() {
 				attrs := []any{"action", ev.Action, "request_id", ev.RequestID}
-				// Zero means "no user" (an export), never log it as an id.
+				// Ноль означает, что пользователя нет (это
+				// выгрузка), такой id в журнал не пишется.
 				if ev.UserID > 0 {
 					attrs = append(attrs, "user_id", ev.UserID)
 				}
@@ -409,7 +410,7 @@ func (d *Dispatcher) flushPlanned(batch []Event) {
 	d.flush(ctx, batch)
 }
 
-// flush sends batch to the sink. A failed batch is logged and dropped.
+// flush отправляет пачку в приёмник. Неудачная пачка пишется в журнал и отбрасывается.
 func (d *Dispatcher) flush(ctx context.Context, batch []Event) {
 	if len(batch) == 0 {
 		return

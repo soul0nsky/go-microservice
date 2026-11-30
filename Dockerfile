@@ -1,22 +1,23 @@
 # syntax=docker/dockerfile:1
-# Go 1.26 image: go.mod requires go >= 1.26.0, older toolchains refuse to build.
+# Образ Go 1.26: go.mod требует go >= 1.26.0, более старый toolchain собирать откажется.
 FROM golang:1.26-alpine AS build
 WORKDIR /src
-# Dependencies first: editing code does not invalidate this cached layer.
+# Сначала зависимости, тогда правка кода не сбрасывает этот слой из кэша.
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/service .
 
-# Pinned tag instead of latest, so the build is reproducible.
+# Конкретный тег вместо latest, чтобы сборка повторялась.
 FROM alpine:3.22
-# Run as an unprivileged user; busybox wget is also what the healthcheck uses.
+# Процесс работает от непривилегированного пользователя.
+# wget из busybox нужен для HEALTHCHECK ниже.
 RUN adduser -D -H -u 10001 app
 COPY --from=build /out/service /usr/local/bin/service
 USER 10001:10001
 EXPOSE 8080
-# depends_on: service_healthy in compose relies on this check.
+# На этой проверке держится depends_on: service_healthy в compose.
 HEALTHCHECK --interval=5s --timeout=2s --start-period=5s --retries=5 \
   CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1
-# Exec form, so the process is PID 1 and receives SIGTERM from docker stop.
+# Exec-форма: процесс получает PID 1 и сам принимает SIGTERM от docker stop.
 ENTRYPOINT ["/usr/local/bin/service"]

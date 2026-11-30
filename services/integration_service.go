@@ -19,47 +19,48 @@ import (
 )
 
 const (
-	// Bucket creation backoff: starts at ensureBaseDelay, doubles, and stops
-	// growing at ensureMaxDelay. There is no overall deadline on purpose.
+	// Пауза между попытками создать бакет начинается с ensureBaseDelay,
+	// удваивается и перестаёт расти на ensureMaxDelay. Общего срока намеренно нет.
 	ensureBaseDelay = 250 * time.Millisecond
 	ensureMaxDelay  = 5 * time.Second
 
-	// An audit batch is written at most auditAttempts times in total.
+	// Пачка аудита записывается не больше auditAttempts раз за всё время.
 	auditAttempts  = 3
 	auditBaseDelay = 250 * time.Millisecond
 
 	contentTypeNDJSON = "application/x-ndjson"
 	contentTypeJSON   = "application/json"
 
-	// Operation names reported to the observer and the error callback.
+	// Имена операций, они же метка op в s3_operations_total и Action в событиях ошибок.
 	opEnsureBucket = "ensure_bucket"
 	opPutAudit     = "put_audit"
 	opPutExport    = "put_export"
 )
 
-// ErrStorageUnavailable is returned when the bucket is not ready yet.
+// ErrStorageUnavailable возвращается, пока бакет не готов.
 var ErrStorageUnavailable = errors.New("storage unavailable")
 
-// ObjectStore is the object storage the integration service writes to.
+// ObjectStore это объектное хранилище, в которое пишет сервис интеграции.
 type ObjectStore interface {
 	EnsureBucket(ctx context.Context) error
 	Put(ctx context.Context, key string, body []byte, contentType string) error
 }
 
-// MinioStore is an ObjectStore backed by a MinIO (S3 compatible) server.
-// The client keeps its own internal retries for network errors; they are left
-// on so a short MinIO hiccup does not cost a whole batch.
+// MinioStore реализует ObjectStore поверх MinIO, S3-совместимого
+// сервера. Встроенные повторы клиента при сетевых ошибках оставлены
+// включёнными, чтобы короткий сбой MinIO не стоил целой пачки.
 type MinioStore struct {
 	client *minio.Client
 	bucket string
 }
 
-// NewMinioStore builds a store for one bucket. It does not contact the server.
+// NewMinioStore создаёт хранилище для одного бакета. К серверу при этом не обращается.
 func NewMinioStore(endpoint, accessKey, secretKey, bucket string, useSSL bool) (*MinioStore, error) {
 	client, err := minio.New(endpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4(accessKey, secretKey, ""),
 		Secure: useSSL,
-		// A fixed region saves a bucket location lookup before the first request.
+		// Фиксированный регион избавляет от запроса
+		// расположения бакета перед первым обращением.
 		Region: "us-east-1",
 	})
 	if err != nil {
@@ -68,7 +69,6 @@ func NewMinioStore(endpoint, accessKey, secretKey, bucket string, useSSL bool) (
 	return &MinioStore{client: client, bucket: bucket}, nil
 }
 
-// EnsureBucket creates the bucket unless it already exists.
 func (m *MinioStore) EnsureBucket(ctx context.Context) error {
 	exists, err := m.client.BucketExists(ctx, m.bucket)
 	if err != nil {
@@ -78,46 +78,45 @@ func (m *MinioStore) EnsureBucket(ctx context.Context) error {
 		return nil
 	}
 	err = m.client.MakeBucket(ctx, m.bucket, minio.MakeBucketOptions{})
-	// Another replica may have created it between the two calls.
+	// Другая реплика могла создать бакет между двумя вызовами.
 	if err != nil && minio.ToErrorResponse(err).Code == "BucketAlreadyOwnedByYou" {
 		return nil
 	}
 	return err
 }
 
-// Put stores body under key.
 func (m *MinioStore) Put(ctx context.Context, key string, body []byte, contentType string) error {
 	_, err := m.client.PutObject(ctx, m.bucket, key, bytes.NewReader(body), int64(len(body)),
 		minio.PutObjectOptions{ContentType: contentType})
 	return err
 }
 
-// Option customizes an IntegrationService; mostly useful in tests.
+// Option настраивает IntegrationService, в основном в тестах.
 type Option func(*IntegrationService)
 
-// WithNow replaces the clock used for object keys.
+// WithNow подменяет часы, по которым строятся ключи объектов.
 func WithNow(now func() time.Time) Option {
 	return func(s *IntegrationService) { s.now = now }
 }
 
-// WithSleep replaces the cancellable sleep used between retries.
+// WithSleep подменяет прерываемую паузу между повторами.
 func WithSleep(sleep func(ctx context.Context, d time.Duration) error) Option {
 	return func(s *IntegrationService) { s.sleep = sleep }
 }
 
-// WithObserve sets a callback that sees every storage operation with its
-// result ("ok" or "error").
+// WithObserve задаёт колбэк, который видит каждую
+// операцию с хранилищем и её результат, ok или error.
 func WithObserve(observe func(op, result string)) Option {
 	return func(s *IntegrationService) { s.observe = observe }
 }
 
-// WithOnError sets a callback invoked when an operation finally fails.
+// WithOnError задаёт колбэк на окончательный сбой операции, после всех повторов.
 func WithOnError(onError func(op string, err error)) Option {
 	return func(s *IntegrationService) { s.onError = onError }
 }
 
-// IntegrationService writes audit batches and user exports to object storage.
-// All methods are safe for concurrent use.
+// IntegrationService пишет пачки аудита и выгрузки пользователей в
+// объектное хранилище. Все методы безопасны для конкурентного вызова.
 type IntegrationService struct {
 	store  ObjectStore
 	bucket string
@@ -130,13 +129,12 @@ type IntegrationService struct {
 
 	ready atomic.Bool
 	seq   atomic.Int64
-	// done is closed when the bucket loop started by Start exits.
+	// done закрывается, когда завершается цикл создания бакета, запущенный из Start.
 	done chan struct{}
 }
 
-// NewIntegrationService returns a service over store. The bucket name is only
-// used for log lines and for Bucket(); the store itself knows which bucket it
-// writes to.
+// NewIntegrationService возвращает сервис поверх store. Имя бакета нужно
+// только для журнала и Bucket(), а в какой бакет писать, store знает сам.
 func NewIntegrationService(store ObjectStore, bucket string, log *slog.Logger, opts ...Option) *IntegrationService {
 	s := &IntegrationService{
 		store:   store,
@@ -165,9 +163,9 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// Start creates the bucket in the background, retrying until it succeeds or
-// ctx is cancelled. The service can be used for HTTP meanwhile: Ready reports
-// false until the bucket exists. Start must be called at most once.
+// Start создаёт бакет в фоне и повторяет попытки, пока не получится или
+// пока не отменён ctx. HTTP тем временем уже работает, и Ready возвращает
+// false, пока бакета нет. Start вызывается не больше одного раза.
 func (s *IntegrationService) Start(ctx context.Context) {
 	go s.ensureBucketLoop(ctx)
 }
@@ -194,13 +192,12 @@ func (s *IntegrationService) ensureBucketLoop(ctx context.Context) {
 	}
 }
 
-// Ready reports whether the bucket has been created. It is safe on a nil
-// receiver, so a typed nil stored in an interface reads as "not ready".
+// Ready сообщает, создан ли бакет. Метод безопасен на nil-получателе,
+// поэтому typed nil, лежащий в интерфейсе, читается как неготовый сервис.
 func (s *IntegrationService) Ready() bool {
 	return s != nil && s.ready.Load()
 }
 
-// Bucket returns the bucket name.
 func (s *IntegrationService) Bucket() string {
 	if s == nil {
 		return ""
@@ -208,8 +205,8 @@ func (s *IntegrationService) Bucket() string {
 	return s.bucket
 }
 
-// PutAuditBatch writes lines (JSON documents without a trailing newline) as
-// one JSONL object and returns its key. It makes three attempts in total.
+// PutAuditBatch записывает lines (JSON-документы без перевода строки в конце)
+// одним объектом JSONL и возвращает его ключ. Всего делается три попытки.
 func (s *IntegrationService) PutAuditBatch(ctx context.Context, lines [][]byte) (key string, err error) {
 	if len(lines) == 0 {
 		return "", nil
@@ -219,8 +216,8 @@ func (s *IntegrationService) PutAuditBatch(ctx context.Context, lines [][]byte) 
 		body.Write(l)
 		body.WriteByte('\n')
 	}
-	// The key is fixed before the first attempt so that retries overwrite the
-	// same object instead of leaving duplicates.
+	// Ключ задаётся до первой попытки, чтобы повторы
+	// перезаписывали тот же объект, а не плодили дубликаты.
 	now := s.now().UTC()
 	key = fmt.Sprintf("audit/%s-%d.jsonl", now.Format("2006/01/02/150405"), s.seq.Add(1))
 
@@ -242,8 +239,8 @@ func (s *IntegrationService) PutAuditBatch(ctx context.Context, lines [][]byte) 
 	return "", err
 }
 
-// ExportUsers writes a snapshot of users as one JSON array and returns the
-// object key. There is a single attempt: the caller's request has a deadline.
+// ExportUsers записывает снимок пользователей одним JSON-массивом и возвращает
+// ключ объекта. Попытка одна, потому что у запроса клиента есть срок.
 func (s *IntegrationService) ExportUsers(ctx context.Context, users []models.User) (key string, err error) {
 	if !s.Ready() {
 		return "", ErrStorageUnavailable
@@ -255,8 +252,8 @@ func (s *IntegrationService) ExportUsers(ctx context.Context, users []models.Use
 	if err != nil {
 		return "", fmt.Errorf("encode users: %w", err)
 	}
-	// Milliseconds plus a random suffix: two exports in the same moment must
-	// not overwrite each other.
+	// Миллисекунды и случайный суффикс нужны, чтобы две
+	// выгрузки в один момент не перезаписали друг друга.
 	var suffix [2]byte
 	_, _ = rand.Read(suffix[:])
 	key = fmt.Sprintf("exports/users-%s-%s.json", s.now().UTC().Format("20060102T150405.000Z"), hex.EncodeToString(suffix[:]))

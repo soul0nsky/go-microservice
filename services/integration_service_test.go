@@ -26,11 +26,11 @@ type integrationPut struct {
 	contentType string
 }
 
-// integrationFakeStore is an in-memory ObjectStore with scripted failures.
+// integrationFakeStore это ObjectStore в памяти с заданными сбоями.
 type integrationFakeStore struct {
 	mu          sync.Mutex
-	ensureFails int // number of EnsureBucket calls that fail; negative means always
-	putFails    int // number of Put calls that fail; negative means always
+	ensureFails int // число падающих вызовов EnsureBucket, отрицательное значит все
+	putFails    int // число падающих вызовов Put, отрицательное значит все
 	ensureCalls int
 	putCalls    int
 	puts        []integrationPut
@@ -69,7 +69,7 @@ func (f *integrationFakeStore) stored() []integrationPut {
 	return append([]integrationPut(nil), f.puts...)
 }
 
-// integrationSleeper records requested sleeps and returns at once.
+// integrationSleeper запоминает запрошенные паузы и сразу возвращается.
 type integrationSleeper struct {
 	mu     sync.Mutex
 	delays []time.Duration
@@ -121,7 +121,7 @@ func integrationFixedClock(ts string) func() time.Time {
 	return func() time.Time { return t }
 }
 
-// integrationWaitReady starts the bucket loop and waits until it succeeds.
+// integrationWaitReady запускает цикл создания бакета и ждёт успеха.
 func integrationWaitReady(t *testing.T, svc *IntegrationService) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -310,7 +310,7 @@ func TestEnsureBucket_NoDeadlineUntilCancel(t *testing.T) {
 		case n == 30:
 			close(reached)
 		}
-		// From the 30th sleep on, block like a real sleep until cancelled.
+		// Начиная с 30-й паузы ждать отмены, как настоящий sleep.
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -372,8 +372,8 @@ func TestExport_KeyFormat(t *testing.T) {
 
 	re := regexp.MustCompile(`^exports/users-20261126T153000\.123Z-[0-9a-f]{4}\.json$`)
 	keys := map[string]bool{}
-	// A 4-hex suffix collides once in 65536; eight keys that are all equal
-	// would mean the suffix is not random.
+	// Суффикс из 4 hex-символов совпадает раз на 65536. Восемь
+	// одинаковых ключей означали бы, что суффикс не случайный.
 	for i := 0; i < 8; i++ {
 		key, err := svc.ExportUsers(context.Background(), []models.User{{ID: 1, Name: "A", Email: "a@example.com"}})
 		if err != nil {
@@ -466,7 +466,7 @@ func TestIntegration_NoSecretInLogs(t *testing.T) {
 		}
 	}
 
-	// Fake store: failures in both operations.
+	// Поддельное хранилище со сбоями в обеих операциях.
 	fake := &integrationFakeStore{ensureFails: -1, putFails: -1}
 	svc := NewIntegrationService(fake, "b", log, WithSleep((&integrationSleeper{}).sleep))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -488,7 +488,7 @@ func TestIntegration_NoSecretInLogs(t *testing.T) {
 	}
 	secrets()
 
-	// Real client against a closed port: real minio-go errors reach the log.
+	// Настоящий клиент на закрытом порту, в журнал доходят настоящие ошибки minio-go.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -527,7 +527,7 @@ func TestIntegration_MinioRoundTrip(t *testing.T) {
 	svc := NewIntegrationService(store, bucket, integrationDiscardLogger())
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	// A second EnsureBucket on an existing bucket must succeed too.
+	// Повторный EnsureBucket на существующем бакете тоже должен пройти.
 	if err := store.EnsureBucket(ctx); err != nil {
 		t.Fatal(err)
 	}
