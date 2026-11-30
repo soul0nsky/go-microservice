@@ -1,21 +1,34 @@
-# ADR-001 — Версия Go, зависимости, образ
+# ADR-001. Версия Go, зависимости и образ
 
-Статус: принято (2026-11-26).
+## Контекст
+
+Задание требует Go 1.22 или новее и называет библиотеки gorilla/mux, prometheus/client_golang, minio-go и
+golang.org/x/time. Dockerfile из лекции собирает образ на `golang:1.22-alpine` и запускает сервис от root на
+`alpine:latest`.
 
 ## Решение
-1. `go.mod`: `module go-microservice`, `go 1.26.0`. Зависимости: gorilla/mux v1.8.1, prometheus/client_golang v1.25.0,
-   minio-go/v7 v7.4.1, golang.org/x/time v0.16.0; тесты — stdlib `testing` + `httptest`.
-   Требование «Go 1.22+» выполняется. Свежие client_golang, minio-go и x/time сами требуют go ≥ 1.26.0.
-2. Dockerfile: `golang:1.26-alpine` → `alpine:3.22`; слои `go.mod go.sum` → `go mod download` → `COPY . .`;
-   `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`; пользователь uid 10001; `HEALTHCHECK` через busybox `wget`
-   на `/healthz`. Образ 27 MB против 37 MB у примера из лекции.
-3. Сборка проверена на linux/arm64 нативно и linux/amd64 эмуляцией (50 с).
 
-## Отклонённые варианты
-| Вариант | Почему нет |
+Модуль называется `go-microservice`, в `go.mod` стоит `go 1.26.0`. Версия выбрана не ради новизны: актуальные
+client_golang v1.25.0, minio-go v7.4.1 и x/time v0.16.0 сами требуют Go 1.26, а gorilla/mux взят последней версией
+v1.8.1. Требование задания «1.22 или новее» при этом выполняется. Тесты написаны на стандартных `testing` и `httptest`.
+
+Образ собирается в две стадии. На `golang:1.26-alpine` сначала копируются только `go.mod` и `go.sum` и скачиваются
+зависимости, потом копируется код и собирается бинарник с `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`. Такой
+порядок сохраняет слой с зависимостями в кэше, пока они не меняются. Итоговый образ на `alpine:3.22`: сервис работает
+от пользователя с uid 10001, `HEALTHCHECK` опрашивает `/healthz` через `wget`. Образ весит 27 МБ, пример из лекции
+давал 37 МБ.
+
+## Что отверг
+
+| Вариант | Почему не подошёл |
 |---|---|
-| `golang:1.22-alpine`, как в лекции | `go.mod requires go >= 1.26.0 (running go 1.22.12; GOTOOLCHAIN=local)` |
-| `go 1.22` + client_golang v1.22.0, minio-go v7.0.88, x/time v0.10.0 | собирается, но зависимости устарели |
-| `GOTOOLCHAIN=auto` в образе 1.22 | скачивает toolchain при каждой сборке |
-| `alpine:latest`, root | непиннутый тег и root |
-| distroless | нет wget/sh, HEALTHCHECK только флагом бинарника |
+| `golang:1.22-alpine`, как в лекции | сборка падает: `go.mod requires go >= 1.26.0 (running go 1.22.12; GOTOOLCHAIN=local)` |
+| Go 1.22 и старые версии библиотек | собирается, но зависимости отстают на несколько лет |
+| `GOTOOLCHAIN=auto` в образе 1.22 | при каждой сборке без кэша скачивает другой компилятор |
+| `alpine:latest` и root | тег может поменяться в любой момент, процесс с правами root без необходимости |
+| distroless | в нём нет `wget` и shell, проверку здоровья пришлось бы встраивать в сам бинарник |
+
+## Как проверено
+
+Образ собирается на linux/arm64 (Apple M4 Pro) и на linux/amd64 через эмуляцию, во втором случае меньше чем за минуту.
+`go vet` и `go test -race` проходят без замечаний.
