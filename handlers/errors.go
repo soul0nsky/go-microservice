@@ -8,14 +8,13 @@ import (
 
 // Коды ошибок API, клиент получает их в поле error.code.
 const (
-	CodeInvalidJSON        = "invalid_json"
-	CodeValidationFailed   = "validation_failed"
-	CodeInvalidID          = "invalid_id"
-	CodeIDMismatch         = "id_mismatch"
-	CodeNotFound           = "not_found"
-	CodeMethodNotAllowed   = "method_not_allowed"
-	CodeBodyTooLarge       = "body_too_large"
-	CodeStorageUnavailable = "storage_unavailable"
+	CodeInvalidJSON      = "invalid_json"
+	CodeValidationFailed = "validation_failed"
+	CodeInvalidID        = "invalid_id"
+	CodeIDMismatch       = "id_mismatch"
+	CodeNotFound         = "not_found"
+	CodeMethodNotAllowed = "method_not_allowed"
+	CodeBodyTooLarge     = "body_too_large"
 )
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

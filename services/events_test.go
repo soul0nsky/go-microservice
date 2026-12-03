@@ -61,12 +61,39 @@ func eventsTestLogger() (*slog.Logger, *eventsLogBuf) {
 	return slog.New(slog.NewJSONHandler(b, &slog.HandlerOptions{Level: slog.LevelDebug})), b
 }
 
-// eventsFakeSink запоминает пачки, err и block меняют его поведение.
+// eventsFakeSink запоминает объекты и пачки, err и block меняют его поведение.
 type eventsFakeSink struct {
 	mu      sync.Mutex
+	events  []Event
 	batches [][][]byte
 	err     error
 	block   bool // ждать ctx вместо возврата
+}
+
+func (s *eventsFakeSink) PutAuditEvent(ctx context.Context, ev Event) (string, error) {
+	if s.block {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return "", s.err
+	}
+	s.events = append(s.events, ev)
+	return fmt.Sprintf("audit/object-%d.json", len(s.events)), nil
+}
+
+func (s *eventsFakeSink) Events() []Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Event(nil), s.events...)
+}
+
+func eventsBatchConfig() DispatcherConfig {
+	cfg := DefaultDispatcherConfig()
+	cfg.AuditMode = AuditModeBatch
+	return cfg
 }
 
 func (s *eventsFakeSink) PutAuditBatch(ctx context.Context, lines [][]byte) (string, error) {
@@ -180,20 +207,58 @@ func TestAudit_EventHasNonZeroID(t *testing.T) {
 	if !strings.Contains(buf.Raw(), `"msg":"audit"`) || !strings.Contains(buf.Raw(), `"user_id":1`) {
 		t.Errorf("audit log line with user_id 1 not found:\n%s", buf.Raw())
 	}
-	batches := sink.Batches()
-	if len(batches) != 1 {
-		t.Fatalf("batches = %d, want 1", len(batches))
-	}
-	evs := eventsDecodeLines(t, batches[0])
+	evs := sink.Events()
 	if len(evs) != 1 || evs[0].UserID < 1 {
-		t.Errorf("batch events = %+v, want one with UserID >= 1", evs)
+		t.Errorf("objects = %+v, want one with UserID >= 1", evs)
+	}
+	if len(sink.Batches()) != 0 {
+		t.Error("object mode wrote a batch")
+	}
+	if n := len(buf.Lines(t, "audit object stored")); n != 1 {
+		t.Errorf("audit object stored lines = %d, want 1", n)
 	}
 }
 
-func TestShutdown_DrainsAudit(t *testing.T) {
+// Сценарий задания: на каждую операцию POST, PUT, DELETE свой объект.
+func TestAudit_ObjectPerOperation(t *testing.T) {
 	log, _ := eventsTestLogger()
 	sink := &eventsFakeSink{}
-	cfg := DefaultDispatcherConfig()
+	d := NewDispatcher(DefaultDispatcherConfig(), log, sink, nil)
+	d.Start()
+	for _, a := range []string{ActionCreate, ActionUpdate, ActionDelete} {
+		d.Publish(Event{Kind: KindUser, Action: a, UserID: 5})
+	}
+	eventsShutdown(t, d)
+
+	evs := sink.Events()
+	if len(evs) != 3 {
+		t.Fatalf("objects = %d, want 3", len(evs))
+	}
+	for i, a := range []string{ActionCreate, ActionUpdate, ActionDelete} {
+		if evs[i].Action != a || evs[i].UserID != 5 {
+			t.Errorf("object %d = %+v, want %s for user 5", i, evs[i], a)
+		}
+	}
+}
+
+func TestShutdown_DrainsAuditObjects(t *testing.T) {
+	log, _ := eventsTestLogger()
+	sink := &eventsFakeSink{}
+	d := NewDispatcher(DefaultDispatcherConfig(), log, sink, nil)
+	d.Start()
+	for i := 1; i <= 250; i++ {
+		d.Publish(Event{Kind: KindUser, Action: ActionUpdate, UserID: int64(i)})
+	}
+	eventsShutdown(t, d)
+	if n := len(sink.Events()); n != 250 {
+		t.Errorf("objects = %d, want 250", n)
+	}
+}
+
+func TestShutdown_DrainsAuditBatches(t *testing.T) {
+	log, _ := eventsTestLogger()
+	sink := &eventsFakeSink{}
+	cfg := eventsBatchConfig()
 	cfg.BatchSize = 100
 	cfg.FlushInterval = time.Hour
 	d := NewDispatcher(cfg, log, sink, nil)
@@ -214,34 +279,25 @@ func TestShutdown_DrainsAudit(t *testing.T) {
 	}
 }
 
-func TestAudit_ExportHasNoZeroUserID(t *testing.T) {
-	log, buf := eventsTestLogger()
+func TestAudit_BatchHoldsEvents(t *testing.T) {
+	log, _ := eventsTestLogger()
 	sink := &eventsFakeSink{}
-	d := NewDispatcher(DefaultDispatcherConfig(), log, sink, nil)
+	d := NewDispatcher(eventsBatchConfig(), log, sink, nil)
 	d.Start()
-	d.Publish(Event{Kind: KindExport, Action: ActionExport, Count: 10, Key: "exports/users-20260101T000000Z.json"})
+	d.Publish(Event{Kind: KindUser, Action: ActionCreate, UserID: 1})
+	d.Publish(Event{Kind: KindUser, Action: ActionDelete, UserID: 1})
 	eventsShutdown(t, d)
 
-	lines := buf.Lines(t, "audit")
-	if len(lines) != 1 {
-		t.Fatalf("audit lines = %d, want 1", len(lines))
-	}
-	l := lines[0]
-	if l["action"] != "EXPORT" || l["count"] != float64(10) || l["key"] == nil {
-		t.Errorf("audit line = %v", l)
-	}
-	if _, has := l["user_id"]; has {
-		t.Errorf("export audit line has user_id: %v", l)
-	}
-	if strings.Contains(buf.Raw(), `"user_id":0`) {
-		t.Error(`log contains "user_id":0`)
+	if len(sink.Events()) != 0 {
+		t.Error("batch mode wrote single objects")
 	}
 	batches := sink.Batches()
-	if len(batches) != 1 || len(batches[0]) != 1 {
-		t.Fatalf("batches = %v", batches)
+	if len(batches) != 1 {
+		t.Fatalf("batches = %d, want 1", len(batches))
 	}
-	if strings.Contains(string(batches[0][0]), "user_id") {
-		t.Errorf("batch line has user_id: %s", batches[0][0])
+	evs := eventsDecodeLines(t, batches[0])
+	if len(evs) != 2 || evs[0].Action != ActionCreate || evs[1].Action != ActionDelete {
+		t.Errorf("batch events = %+v", evs)
 	}
 }
 
@@ -390,10 +446,24 @@ func TestShutdown_Idempotent(t *testing.T) {
 	}
 }
 
-func TestShutdown_SinkErrorLogsLost(t *testing.T) {
+func TestAudit_SinkErrorLogsLostObject(t *testing.T) {
 	log, buf := eventsTestLogger()
 	sink := &eventsFakeSink{err: errors.New("s3 down")}
 	d := NewDispatcher(DefaultDispatcherConfig(), log, sink, nil)
+	d.Start()
+	d.Publish(Event{Kind: KindUser, Action: ActionUpdate, UserID: 1})
+	d.Publish(Event{Kind: KindUser, Action: ActionUpdate, UserID: 2})
+	eventsShutdown(t, d)
+
+	if n := len(buf.Lines(t, "audit object lost")); n != 2 {
+		t.Errorf("audit object lost lines = %d, want 2", n)
+	}
+}
+
+func TestShutdown_SinkErrorLogsLostBatch(t *testing.T) {
+	log, buf := eventsTestLogger()
+	sink := &eventsFakeSink{err: errors.New("s3 down")}
+	d := NewDispatcher(eventsBatchConfig(), log, sink, nil)
 	d.Start()
 	d.Publish(Event{Kind: KindUser, Action: ActionUpdate, UserID: 1})
 	d.Publish(Event{Kind: KindUser, Action: ActionUpdate, UserID: 2})
@@ -405,40 +475,88 @@ func TestShutdown_SinkErrorLogsLost(t *testing.T) {
 	}
 }
 
-func TestShutdown_ContextBoundsFinalFlush(t *testing.T) {
-	log, _ := eventsTestLogger()
-	sink := &eventsFakeSink{block: true}
-	d := NewDispatcher(DefaultDispatcherConfig(), log, sink, nil)
-	d.Start()
-	d.Publish(Event{Kind: KindUser, Action: ActionUpdate, UserID: 1})
+// Запись в S3, начатая после Shutdown, наследует его срок (putCtx), и воркер
+// завершается вскоре после дедлайна, а не через auditPutTimeout.
+func TestShutdown_ContextBoundsAuditWrites(t *testing.T) {
+	for _, mode := range []string{AuditModeObject, AuditModeBatch} {
+		t.Run(mode, func(t *testing.T) {
+			log, _ := eventsTestLogger()
+			sink := &eventsFakeSink{block: true}
+			cfg := DefaultDispatcherConfig()
+			cfg.AuditMode = mode
+			cfg.FlushInterval = time.Hour
+			d := NewDispatcher(cfg, log, sink, nil)
+			// Воркер держит событие, пока не вызван Shutdown, поэтому запись
+			// в приёмник гарантированно начинается после него.
+			release := make(chan struct{})
+			d.beforeHandle = func(worker string, _ Event) {
+				if worker == WorkerAudit {
+					<-release
+				}
+			}
+			d.Start()
+			d.Publish(Event{Kind: KindUser, Action: ActionUpdate, UserID: 1})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	err := d.Shutdown(ctx)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("Shutdown = %v, want deadline exceeded", err)
-	}
-	if time.Since(start) > 2*time.Second {
-		t.Error("Shutdown ignored the context deadline")
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			errc := make(chan error, 1)
+			go func() { errc <- d.Shutdown(ctx) }()
+			// Shutdown выставляет stopCtx под блокировкой до закрытия каналов.
+			deadline := time.Now().Add(time.Second)
+			for {
+				d.mu.RLock()
+				closed := d.closed
+				d.mu.RUnlock()
+				if closed || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			close(release)
+
+			if err := <-errc; !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Shutdown = %v, want deadline exceeded", err)
+			}
+			done := make(chan struct{})
+			go func() { d.wg.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("audit worker outlived the shutdown deadline: put did not inherit stopCtx")
+			}
+		})
 	}
 }
 
-func TestAudit_NilSinkSkipsBatch(t *testing.T) {
-	log, buf := eventsTestLogger()
-	d := NewDispatcher(DefaultDispatcherConfig(), log, nil, nil)
-	d.Start()
-	d.Publish(Event{Kind: KindUser, Action: ActionDelete, UserID: 3, Email: "x@example.com"})
-	eventsShutdown(t, d)
-	if n := len(buf.Lines(t, "audit batch skipped")); n != 1 {
-		t.Errorf("audit batch skipped lines = %d, want 1", n)
+func TestAudit_NilSinkSkips(t *testing.T) {
+	for _, tc := range []struct{ mode, msg string }{
+		{AuditModeObject, "audit object skipped"},
+		{AuditModeBatch, "audit batch skipped"},
+	} {
+		log, buf := eventsTestLogger()
+		cfg := DefaultDispatcherConfig()
+		cfg.AuditMode = tc.mode
+		d := NewDispatcher(cfg, log, nil, nil)
+		d.Start()
+		d.Publish(Event{Kind: KindUser, Action: ActionDelete, UserID: 3, Email: "x@example.com"})
+		eventsShutdown(t, d)
+		if n := len(buf.Lines(t, tc.msg)); n != 1 {
+			t.Errorf("%s: %q lines = %d, want 1", tc.mode, tc.msg, n)
+		}
+	}
+}
+
+func TestDispatcherConfig_UnknownModeIsObject(t *testing.T) {
+	cfg := DispatcherConfig{AuditMode: "stream"}.withDefaults()
+	if cfg.AuditMode != AuditModeObject {
+		t.Errorf("mode = %q, want %q", cfg.AuditMode, AuditModeObject)
 	}
 }
 
 func TestAudit_TimerFlush(t *testing.T) {
 	log, _ := eventsTestLogger()
 	sink := &eventsFakeSink{}
-	cfg := DefaultDispatcherConfig()
+	cfg := eventsBatchConfig()
 	cfg.FlushInterval = 20 * time.Millisecond
 	d := NewDispatcher(cfg, log, sink, nil)
 	d.Start()

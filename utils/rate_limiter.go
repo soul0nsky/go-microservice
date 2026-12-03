@@ -7,39 +7,39 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// WritesLimiter это лимитер по алгоритму token bucket для методов, которые меняют данные.
-type WritesLimiter struct {
+// RateLimiter ограничивает поток запросов к API по алгоритму token bucket.
+// Ведро общее на весь сервис, а не на клиента: в задании нужен лимит на
+// сервис целиком, и wrk ходит с одного адреса.
+type RateLimiter struct {
 	lim *rate.Limiter
 	now func() time.Time
 	// OnLimited, если задан, вызывается на каждый отклонённый запрос.
 	OnLimited func()
 }
 
-// NewWritesLimiter пропускает rps запросов в секунду с запасом burst токенов.
+// NewRateLimiter пропускает rps запросов в секунду с запасом burst токенов.
 // now передаётся снаружи, чтобы тесты управляли временем, nil означает
 // time.Now. rate.Limit(rps) задаётся в событиях в секунду. Если строить лимит
 // из интервала, 1000 незаметно превратилось бы в одно событие в секунду.
-func NewWritesLimiter(rps float64, burst int, now func() time.Time) *WritesLimiter {
+func NewRateLimiter(rps float64, burst int, now func() time.Time) *RateLimiter {
 	if now == nil {
 		now = time.Now
 	}
-	return &WritesLimiter{lim: rate.NewLimiter(rate.Limit(rps), burst), now: now}
+	return &RateLimiter{lim: rate.NewLimiter(rate.Limit(rps), burst), now: now}
 }
 
-// Middleware отвечает 429 на POST, PUT и DELETE, когда токены кончились.
-// Чтение и служебные пути проходят без проверки. wrk держит по одному
-// запросу на соединение, и по закону Литтла общий лимит 1000 req/s поднял бы
-// среднюю задержку намного выше 10 мс и отклонил бы большую часть нагрузки.
-func (l *WritesLimiter) Middleware(next http.Handler) http.Handler {
+// Middleware отвечает 429 на любой запрос к API, когда токены кончились,
+// GET тоже: wrk без Lua-скрипта шлёт только GET, и прогон 2 должен упереться
+// в лимит. Служебные /metrics, /healthz и /readyz идут мимо лимита, чтобы
+// Prometheus и healthcheck Docker видели сервис и под нагрузкой.
+//
+// Лимитер не ждёт токен (Allow, а не Wait). Лишний запрос сразу получает 429,
+// поэтому задержка принятых запросов не растёт. При RATE_LIMIT=1000000 токены
+// пополняются раз в микросекунду, и прогон 1 лимит не замечает.
+func (l *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/metrics", "/healthz", "/readyz":
-			next.ServeHTTP(w, r)
-			return
-		}
-		switch r.Method {
-		case http.MethodPost, http.MethodPut, http.MethodDelete:
-		default:
 			next.ServeHTTP(w, r)
 			return
 		}

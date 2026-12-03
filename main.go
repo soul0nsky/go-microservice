@@ -59,6 +59,7 @@ func main() {
 		AuditBuffer:   4096,
 		NotifyBuffer:  1024,
 		ErrorsBuffer:  1024,
+		AuditMode:     cfg.AuditMode,
 		BatchSize:     cfg.AuditBatchSize,
 		FlushInterval: cfg.AuditFlushInterval,
 	}, log, integ, m)
@@ -75,14 +76,15 @@ func main() {
 	router := handlers.NewRouter(handlers.Deps{Users: users, Events: disp, Integration: integ, Log: log})
 	router.Handle("/metrics", m.Handler()).Methods(http.MethodGet)
 
-	// Лимит стоит только на запись. Общий лимит на GET превратил
-	// бы почти весь тест на 500 соединений в ответы 429.
-	lim := utils.NewWritesLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst, time.Now)
+	// Лимит общий на все запросы к API, GET тоже. RATE_LIMIT и RATE_BURST
+	// задаются в docker-compose.yml: 1000000 для прогона 1, 1000 для прогона 2.
+	lim := utils.NewRateLimiter(cfg.RateLimit, cfg.RateBurst, time.Now)
 	lim.OnLimited = m.RateLimited
 
-	// Порядок снаружи внутрь: recover, metrics, limiter,
-	// router, поэтому метрики видят и 404, 405, 429.
-	handler := utils.Recover(log, func(r *http.Request, v any, stack []byte) {
+	// Порядок снаружи внутрь: metrics, recover, limiter, router. Метрики
+	// стоят снаружи всего, поэтому видят 404, 405, 429 от лимитера и 500,
+	// в который Recover превращает панику: http_requests_total{status="500"}.
+	recovered := utils.Recover(log, func(r *http.Request, v any, stack []byte) {
 		disp.Publish(services.Event{
 			Kind:      services.KindError,
 			Action:    utils.CodeInternal,
@@ -91,7 +93,8 @@ func main() {
 			RequestID: utils.RequestID(r.Context()),
 			At:        time.Now().UTC(),
 		})
-	})(m.Middleware(router, lim.Middleware(router)))
+	})(lim.Middleware(router))
+	handler := m.Middleware(router, recovered)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

@@ -21,52 +21,75 @@ func limiterStatus(h http.Handler, method, path string) int {
 	return rec.Code
 }
 
+// Прогон 2 задания: RATE_LIMIT=1000, RATE_BURST=100, wrk шлёт GET.
 func TestLimiter_AllowsBurstThen1000PerSecond(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
 	now := t0
 	clock := func() time.Time { return now }
-	h := NewWritesLimiter(1000, 5000, clock).Middleware(limiterNext())
+	h := NewRateLimiter(1000, 100, clock).Middleware(limiterNext())
 
-	for i := 0; i < 5000; i++ {
-		if got := limiterStatus(h, http.MethodPost, "/api/users"); got != http.StatusCreated {
+	for i := 0; i < 100; i++ {
+		if got := limiterStatus(h, http.MethodGet, "/api/users"); got != http.StatusCreated {
 			t.Fatalf("burst request %d: status %d, want 201", i+1, got)
 		}
 	}
-	if got := limiterStatus(h, http.MethodPost, "/api/users"); got != http.StatusTooManyRequests {
-		t.Fatalf("request 5001: status %d, want 429", got)
+	if got := limiterStatus(h, http.MethodGet, "/api/users"); got != http.StatusTooManyRequests {
+		t.Fatalf("request 101: status %d, want 429", got)
 	}
 
-	now = t0.Add(time.Second)
-	for i := 0; i < 1000; i++ {
-		if got := limiterStatus(h, http.MethodPost, "/api/users"); got != http.StatusCreated {
+	// За 50 мс набегает 50 токенов.
+	now = t0.Add(50 * time.Millisecond)
+	for i := 0; i < 50; i++ {
+		if got := limiterStatus(h, http.MethodGet, "/api/users"); got != http.StatusCreated {
 			t.Fatalf("refill request %d: status %d, want 201", i+1, got)
 		}
 	}
-	if got := limiterStatus(h, http.MethodPost, "/api/users"); got != http.StatusTooManyRequests {
+	if got := limiterStatus(h, http.MethodGet, "/api/users"); got != http.StatusTooManyRequests {
 		t.Fatalf("request after refill: status %d, want 429", got)
 	}
 }
 
-func TestLimiter_DoesNotLimitGET(t *testing.T) {
+// Прогон 1 задания: RATE_LIMIT=1000000 с тем же burst 100 не режет поток.
+func TestLimiter_HighLimitDoesNotReject(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
-	h := NewWritesLimiter(1, 1, func() time.Time { return t0 }).Middleware(limiterNext())
+	now := t0
+	h := NewRateLimiter(1_000_000, 100, func() time.Time { return now }).Middleware(limiterNext())
 
-	for i := 0; i < 1000; i++ {
-		if got := limiterStatus(h, http.MethodGet, "/api/users"); got != http.StatusCreated {
-			t.Fatalf("GET %d: status %d, want pass-through", i+1, got)
-		}
-	}
-	for _, m := range []string{http.MethodHead, http.MethodOptions, http.MethodPatch} {
-		for i := 0; i < 5; i++ {
-			if got := limiterStatus(h, m, "/api/users"); got != http.StatusCreated {
-				t.Fatalf("%s %d: status %d, want pass-through", m, i+1, got)
+	// 20 соединений wrk приходят пачками по 20 запросов в один момент, пачка
+	// каждые 100 мкс: 200 000 запросов в секунду, больше 126 831 из прогона 1.
+	for i := 0; i < 10_000; i++ {
+		now = t0.Add(time.Duration(i) * 100 * time.Microsecond)
+		for c := 0; c < 20; c++ {
+			if got := limiterStatus(h, http.MethodGet, "/api/users"); got != http.StatusCreated {
+				t.Fatalf("batch %d, request %d: status %d, want 201", i+1, c+1, got)
 			}
 		}
 	}
+}
+
+func TestLimiter_LimitsAllMethods(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0)
+	h := NewRateLimiter(1, 1, func() time.Time { return t0 }).Middleware(limiterNext())
+
+	if got := limiterStatus(h, http.MethodGet, "/api/users"); got != http.StatusCreated {
+		t.Fatalf("first GET: status %d, want 201", got)
+	}
+	for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+		if got := limiterStatus(h, m, "/api/users/1"); got != http.StatusTooManyRequests {
+			t.Fatalf("%s: status %d, want 429", m, got)
+		}
+	}
+}
+
+func TestLimiter_ServicePathsBypass(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0)
+	h := NewRateLimiter(1, 1, func() time.Time { return t0 }).Middleware(limiterNext())
+	limiterStatus(h, http.MethodGet, "/api/users") // единственный токен
+
 	for _, p := range []string{"/healthz", "/readyz", "/metrics"} {
-		for i := 0; i < 3; i++ {
-			if got := limiterStatus(h, http.MethodPost, p); got != http.StatusCreated {
-				t.Fatalf("POST %s %d: status %d, want pass-through", p, i+1, got)
+		for i := 0; i < 100; i++ {
+			if got := limiterStatus(h, http.MethodGet, p); got != http.StatusCreated {
+				t.Fatalf("GET %s %d: status %d, want pass-through", p, i+1, got)
 			}
 		}
 	}
@@ -74,7 +97,7 @@ func TestLimiter_DoesNotLimitGET(t *testing.T) {
 
 func TestLimiter_Returns429WithRetryAfter(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
-	lim := NewWritesLimiter(1, 1, func() time.Time { return t0 })
+	lim := NewRateLimiter(1, 1, func() time.Time { return t0 })
 	limited := 0
 	lim.OnLimited = func() { limited++ }
 	h := Recover(NewLogger("info", &bytes.Buffer{}), nil)(lim.Middleware(limiterNext()))
@@ -82,7 +105,7 @@ func TestLimiter_Returns429WithRetryAfter(t *testing.T) {
 	if got := limiterStatus(h, http.MethodPost, "/api/users"); got != http.StatusCreated {
 		t.Fatalf("first POST: status %d, want 201", got)
 	}
-	for _, m := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+	for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(m, "/api/users/1", nil))
 		if rec.Code != http.StatusTooManyRequests {
@@ -102,11 +125,7 @@ func TestLimiter_Returns429WithRetryAfter(t *testing.T) {
 			t.Fatalf("%s: unexpected body %s", m, rec.Body)
 		}
 	}
-	// У PATCH нет маршрута, и лимит на него не действует.
-	if got := limiterStatus(h, http.MethodPatch, "/api/users/1"); got != http.StatusCreated {
-		t.Fatalf("PATCH: status %d, want pass-through", got)
-	}
-	if limited != 3 {
-		t.Fatalf("OnLimited called %d times, want 3", limited)
+	if limited != 4 {
+		t.Fatalf("OnLimited called %d times, want 4", limited)
 	}
 }

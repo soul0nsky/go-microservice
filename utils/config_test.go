@@ -19,13 +19,14 @@ func TestConfig_Defaults(t *testing.T) {
 	}
 	want := Config{
 		HTTPAddr:           ":8080",
-		RateLimitRPS:       1000,
-		RateLimitBurst:     5000,
+		RateLimit:          1000,
+		RateBurst:          100,
 		S3Endpoint:         "minio:9000",
 		S3Bucket:           "users-audit",
 		S3AccessKey:        "minioadmin",
 		S3SecretKey:        "minioadmin",
 		S3UseSSL:           false,
+		AuditMode:          "object",
 		AuditBatchSize:     100,
 		AuditFlushInterval: 5 * time.Second,
 		LogLevel:           "info",
@@ -39,11 +40,12 @@ func TestConfig_Defaults(t *testing.T) {
 func TestConfig_EnvOverride(t *testing.T) {
 	c, err := LoadConfig(envFrom(map[string]string{
 		"HTTP_ADDR":            ":9999",
-		"RATE_LIMIT_RPS":       "250.5",
-		"RATE_LIMIT_BURST":     "10",
+		"RATE_LIMIT":           "1000000",
+		"RATE_BURST":           "10",
 		"S3_ENDPOINT":          "s3.local:9000",
 		"S3_BUCKET":            "b",
 		"S3_USE_SSL":           "true",
+		"AUDIT_MODE":           "batch",
 		"AUDIT_BATCH_SIZE":     "7",
 		"AUDIT_FLUSH_INTERVAL": "250ms",
 		"LOG_LEVEL":            "debug",
@@ -52,9 +54,9 @@ func TestConfig_EnvOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.HTTPAddr != ":9999" || c.RateLimitRPS != 250.5 || c.RateLimitBurst != 10 ||
+	if c.HTTPAddr != ":9999" || c.RateLimit != 1_000_000 || c.RateBurst != 10 ||
 		c.S3Endpoint != "s3.local:9000" || c.S3Bucket != "b" || !c.S3UseSSL ||
-		c.AuditBatchSize != 7 || c.AuditFlushInterval != 250*time.Millisecond ||
+		c.AuditMode != "batch" || c.AuditBatchSize != 7 || c.AuditFlushInterval != 250*time.Millisecond ||
 		c.LogLevel != "debug" || c.ShutdownTimeout != 3*time.Second {
 		t.Fatalf("unexpected config %+v", c)
 	}
@@ -62,15 +64,18 @@ func TestConfig_EnvOverride(t *testing.T) {
 
 func TestConfig_InvalidValue(t *testing.T) {
 	cases := []struct{ name, value string }{
-		{"RATE_LIMIT_RPS", "abc"},
-		{"RATE_LIMIT_RPS", "0"},
-		{"RATE_LIMIT_RPS", "-5"},
-		{"RATE_LIMIT_BURST", "0"},
-		{"RATE_LIMIT_BURST", "-1"},
-		{"RATE_LIMIT_BURST", "1.5"},
+		{"RATE_LIMIT", "abc"},
+		{"RATE_LIMIT", "0"},
+		{"RATE_LIMIT", "-5"},
+		{"RATE_LIMIT", "NaN"},
+		{"RATE_LIMIT", "Inf"},
+		{"RATE_BURST", "0"},
+		{"RATE_BURST", "-1"},
+		{"RATE_BURST", "1.5"},
+		{"S3_USE_SSL", "maybe"},
+		{"AUDIT_MODE", "stream"},
 		{"AUDIT_BATCH_SIZE", "x"},
 		{"AUDIT_BATCH_SIZE", "0"},
-		{"S3_USE_SSL", "maybe"},
 		{"AUDIT_FLUSH_INTERVAL", "soon"},
 		{"AUDIT_FLUSH_INTERVAL", "-1s"},
 		{"SHUTDOWN_TIMEOUT", "10"},

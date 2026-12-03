@@ -1,12 +1,16 @@
 package metrics
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
+
+	"go-microservice/utils"
 )
 
 func metricsNewRouter(withErrorHandlers bool) *mux.Router {
@@ -54,7 +58,7 @@ func TestMetrics_CountsUnmatched404(t *testing.T) {
 		m := New()
 		metricsServe(m.Middleware(router, router), http.MethodGet, "/nope")
 		out := metricsScrape(t, m)
-		want := `http_requests_total{code="404",method="GET",route="unmatched"} 1`
+		want := `http_requests_total{endpoint="unmatched",method="GET",status="404"} 1`
 		if !metricsHasLine(out, want) {
 			t.Fatalf("withHandlers=%v: missing %q in:\n%s", withHandlers, want, out)
 		}
@@ -83,12 +87,12 @@ func TestMetrics_RouteTemplateNotPath(t *testing.T) {
 		metricsServe(h, http.MethodGet, "/api/users/"+id)
 	}
 	out := metricsScrape(t, m)
-	want := `http_requests_total{code="200",method="GET",route="/api/users/{id}"} 3`
+	want := `http_requests_total{endpoint="/api/users/{id}",method="GET",status="200"} 3`
 	if !metricsHasLine(out, want) {
 		t.Fatalf("missing %q in:\n%s", want, out)
 	}
 	for _, id := range []string{"1", "2", "3"} {
-		if strings.Contains(out, `route="/api/users/`+id+`"`) {
+		if strings.Contains(out, `endpoint="/api/users/`+id+`"`) {
 			t.Fatalf("raw path leaked into a label:\n%s", out)
 		}
 	}
@@ -99,12 +103,12 @@ func TestMetrics_MethodNotAllowedLabel(t *testing.T) {
 	m := New()
 	metricsServe(m.Middleware(router, router), http.MethodPatch, "/api/users/1")
 	out := metricsScrape(t, m)
-	want := `http_requests_total{code="405",method="OTHER",route="method_not_allowed"} 1`
+	want := `http_requests_total{endpoint="method_not_allowed",method="OTHER",status="405"} 1`
 	if !metricsHasLine(out, want) {
 		t.Fatalf("missing %q in:\n%s", want, out)
 	}
 	for _, l := range strings.Split(out, "\n") {
-		if strings.Contains(l, `route="/api/users/{id}"`) && strings.Contains(l, `code="405"`) {
+		if strings.Contains(l, `endpoint="/api/users/{id}"`) && strings.Contains(l, `status="405"`) {
 			t.Fatalf("405 got a route template: %s", l)
 		}
 	}
@@ -115,7 +119,7 @@ func TestMetrics_HistogramBuckets(t *testing.T) {
 	m := New()
 	metricsServe(m.Middleware(router, router), http.MethodGet, "/api/users")
 	out := metricsScrape(t, m)
-	prefix := `http_request_duration_seconds_bucket{method="GET",route="/api/users",`
+	prefix := `http_request_duration_seconds_bucket{endpoint="/api/users",method="GET",`
 	n := 0
 	for _, l := range strings.Split(out, "\n") {
 		if strings.HasPrefix(l, prefix) {
@@ -137,7 +141,7 @@ func TestMetrics_CountersAndGauges(t *testing.T) {
 	m.RateLimited()
 	m.RateLimited()
 	m.WorkerEvent("audit", "dropped")
-	m.S3Op("put_export", "ok")
+	m.S3Op("put_audit", "ok")
 	if err := m.RegisterQueueLength("audit", func() int { return 7 }); err != nil {
 		t.Fatal(err)
 	}
@@ -149,10 +153,50 @@ func TestMetrics_CountersAndGauges(t *testing.T) {
 		`http_rate_limited_total 2`,
 		`worker_events_total{result="dropped",worker="audit"} 1`,
 		`worker_queue_length{worker="audit"} 7`,
-		`s3_operations_total{op="put_export",result="ok"} 1`,
+		`s3_operations_total{op="put_audit",result="ok"} 1`,
 	} {
 		if !metricsHasLine(out, want) {
 			t.Fatalf("missing %q in:\n%s", want, out)
 		}
+	}
+}
+
+// Прогон 2 задания ищет в /metrics строку http_requests_total со status="429".
+// Цепочка та же, что в main.go: метрики снаружи, лимитер внутри.
+func TestMetrics_RateLimited429InRequestsTotal(t *testing.T) {
+	router := metricsNewRouter(true)
+	m := New()
+	t0 := time.Unix(1_700_000_000, 0)
+	lim := utils.NewRateLimiter(1000, 100, func() time.Time { return t0 })
+	lim.OnLimited = m.RateLimited
+	h := m.Middleware(router, lim.Middleware(router))
+	for i := 0; i < 150; i++ {
+		metricsServe(h, http.MethodGet, "/api/users")
+	}
+	out := metricsScrape(t, m)
+	for _, want := range []string{
+		`http_requests_total{endpoint="/api/users",method="GET",status="200"} 100`,
+		`http_requests_total{endpoint="/api/users",method="GET",status="429"} 50`,
+		`http_rate_limited_total 50`,
+	} {
+		if !metricsHasLine(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+// Паника в обработчике превращается Recover в 500, и метрики стоят снаружи
+// Recover, поэтому ошибка видна как http_requests_total{status="500"}.
+func TestMetrics_PanicCountedAs500(t *testing.T) {
+	r := mux.NewRouter()
+	r.HandleFunc("/api/users", func(http.ResponseWriter, *http.Request) { panic("boom") }).Methods(http.MethodGet)
+	m := New()
+	lim := utils.NewRateLimiter(1000, 100, nil)
+	h := m.Middleware(r, utils.Recover(utils.NewLogger("info", &bytes.Buffer{}), nil)(lim.Middleware(r)))
+	metricsServe(h, http.MethodGet, "/api/users")
+	out := metricsScrape(t, m)
+	want := `http_requests_total{endpoint="/api/users",method="GET",status="500"} 1`
+	if !metricsHasLine(out, want) {
+		t.Fatalf("missing %q in:\n%s", want, out)
 	}
 }

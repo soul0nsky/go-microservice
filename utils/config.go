@@ -3,6 +3,7 @@ package utils
 import (
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"time"
 )
@@ -10,13 +11,14 @@ import (
 // Config хранит настройки сервиса из переменных окружения.
 type Config struct {
 	HTTPAddr           string
-	RateLimitRPS       float64
-	RateLimitBurst     int
+	RateLimit          float64
+	RateBurst          int
 	S3Endpoint         string
 	S3Bucket           string
 	S3AccessKey        string
 	S3SecretKey        string
 	S3UseSSL           bool
+	AuditMode          string
 	AuditBatchSize     int
 	AuditFlushInterval time.Duration
 	LogLevel           string
@@ -33,23 +35,30 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		S3Bucket:           str(getenv, "S3_BUCKET", "users-audit"),
 		S3AccessKey:        str(getenv, "S3_ACCESS_KEY", "minioadmin"),
 		S3SecretKey:        str(getenv, "S3_SECRET_KEY", "minioadmin"),
+		AuditMode:          str(getenv, "AUDIT_MODE", "object"),
 		LogLevel:           str(getenv, "LOG_LEVEL", "info"),
 		AuditFlushInterval: 5 * time.Second,
 		ShutdownTimeout:    10 * time.Second,
 	}
 
 	var err error
-	if c.RateLimitRPS, err = floatVar(getenv, "RATE_LIMIT_RPS", 1000); err != nil {
+	// Имена RATE_LIMIT и RATE_BURST и умолчания 1000 и 100 заданы новой редакцией задания.
+	if c.RateLimit, err = floatVar(getenv, "RATE_LIMIT", 1000); err != nil {
 		return Config{}, err
 	}
-	if c.RateLimitRPS <= 0 {
-		return Config{}, fmt.Errorf("RATE_LIMIT_RPS: must be greater than 0, got %v", c.RateLimitRPS)
+	if c.RateLimit <= 0 {
+		return Config{}, fmt.Errorf("RATE_LIMIT: must be greater than 0, got %v", c.RateLimit)
 	}
-	if c.RateLimitBurst, err = intVar(getenv, "RATE_LIMIT_BURST", 5000); err != nil {
+	if c.RateBurst, err = intVar(getenv, "RATE_BURST", 100); err != nil {
 		return Config{}, err
 	}
-	if c.RateLimitBurst < 1 {
-		return Config{}, fmt.Errorf("RATE_LIMIT_BURST: must be at least 1, got %d", c.RateLimitBurst)
+	if c.RateBurst < 1 {
+		return Config{}, fmt.Errorf("RATE_BURST: must be at least 1, got %d", c.RateBurst)
+	}
+	// object пишет каждую операцию отдельным JSON-объектом, как в задании;
+	// batch копит события и пишет пачку одним объектом JSONL.
+	if c.AuditMode != "object" && c.AuditMode != "batch" {
+		return Config{}, fmt.Errorf("AUDIT_MODE: want object or batch, got %q", c.AuditMode)
 	}
 	if c.AuditBatchSize, err = intVar(getenv, "AUDIT_BATCH_SIZE", 100); err != nil {
 		return Config{}, err
@@ -57,10 +66,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if c.AuditBatchSize < 1 {
 		return Config{}, fmt.Errorf("AUDIT_BATCH_SIZE: must be at least 1, got %d", c.AuditBatchSize)
 	}
-	if c.S3UseSSL, err = boolVar(getenv, "S3_USE_SSL", false); err != nil {
+	if c.AuditFlushInterval, err = durationVar(getenv, "AUDIT_FLUSH_INTERVAL", c.AuditFlushInterval); err != nil {
 		return Config{}, err
 	}
-	if c.AuditFlushInterval, err = durationVar(getenv, "AUDIT_FLUSH_INTERVAL", c.AuditFlushInterval); err != nil {
+	if c.S3UseSSL, err = boolVar(getenv, "S3_USE_SSL", false); err != nil {
 		return Config{}, err
 	}
 	if c.ShutdownTimeout, err = durationVar(getenv, "SHUTDOWN_TIMEOUT", c.ShutdownTimeout); err != nil {
@@ -74,11 +83,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("http_addr", c.HTTPAddr),
-		slog.Float64("rate_limit_rps", c.RateLimitRPS),
-		slog.Int("rate_limit_burst", c.RateLimitBurst),
+		slog.Float64("rate_limit", c.RateLimit),
+		slog.Int("rate_burst", c.RateBurst),
 		slog.String("s3_endpoint", c.S3Endpoint),
 		slog.String("s3_bucket", c.S3Bucket),
 		slog.Bool("s3_use_ssl", c.S3UseSSL),
+		slog.String("audit_mode", c.AuditMode),
 		slog.Int("audit_batch_size", c.AuditBatchSize),
 		slog.Duration("audit_flush_interval", c.AuditFlushInterval),
 		slog.String("log_level", c.LogLevel),
@@ -111,7 +121,8 @@ func floatVar(getenv func(string) string, key string, def float64) (float64, err
 		return def, nil
 	}
 	f, err := strconv.ParseFloat(v, 64)
-	if err != nil || f < 0 {
+	// NaN проходит любые сравнения, поэтому отсекается отдельно, как и Inf.
+	if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0, fmt.Errorf("%s: want a non-negative number, got %q", key, v)
 	}
 	return f, nil

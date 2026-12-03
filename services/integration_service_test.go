@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -16,8 +15,6 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
-
-	"go-microservice/models"
 )
 
 type integrationPut struct {
@@ -154,7 +151,7 @@ func TestAuditBatch_KeyFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if key != "audit/2026/11/26/153000-1.jsonl" {
+	if key != "audit/2026/11/26/153000-batch-1.jsonl" {
 		t.Fatalf("key %q", key)
 	}
 	puts := store.stored()
@@ -172,7 +169,7 @@ func TestAuditBatch_KeyFormat(t *testing.T) {
 	}
 
 	key2, err := svc.PutAuditBatch(context.Background(), [][]byte{[]byte(`{}`)})
-	if err != nil || key2 != "audit/2026/11/26/153000-2.jsonl" {
+	if err != nil || key2 != "audit/2026/11/26/153000-batch-2.jsonl" {
 		t.Fatalf("second key %q, err %v", key2, err)
 	}
 }
@@ -183,7 +180,7 @@ func TestAuditBatch_UsesUTC(t *testing.T) {
 	svc := NewIntegrationService(&integrationFakeStore{}, "b", integrationDiscardLogger(),
 		WithNow(func() time.Time { return at }))
 	key, err := svc.PutAuditBatch(context.Background(), [][]byte{[]byte(`{}`)})
-	if err != nil || key != "audit/2026/11/26/220509-1.jsonl" {
+	if err != nil || key != "audit/2026/11/26/220509-batch-1.jsonl" {
 		t.Fatalf("key %q, err %v", key, err)
 	}
 }
@@ -289,9 +286,6 @@ func TestEnsureBucket_Backoff(t *testing.T) {
 	if !strings.Contains(buf.String(), "s3 bucket ready") || !strings.Contains(buf.String(), "attempts=3") {
 		t.Fatalf("log %q", buf.String())
 	}
-	if svc.Bucket() != "users-audit" {
-		t.Fatalf("bucket %q", svc.Bucket())
-	}
 }
 
 func TestEnsureBucket_NoDeadlineUntilCancel(t *testing.T) {
@@ -363,92 +357,79 @@ func TestEnsureBucket_NoDeadlineUntilCancel(t *testing.T) {
 	}
 }
 
-func TestExport_KeyFormat(t *testing.T) {
-	store := &integrationFakeStore{}
-	obs := &integrationObserved{}
-	svc := NewIntegrationService(store, "b", integrationDiscardLogger(),
-		WithNow(integrationFixedClock("2026-11-26T15:30:00.123Z")), WithObserve(obs.observe))
-	integrationWaitReady(t, svc)
-
-	re := regexp.MustCompile(`^exports/users-20261126T153000\.123Z-[0-9a-f]{4}\.json$`)
-	keys := map[string]bool{}
-	// Суффикс из 4 hex-символов совпадает раз на 65536. Восемь
-	// одинаковых ключей означали бы, что суффикс не случайный.
-	for i := 0; i < 8; i++ {
-		key, err := svc.ExportUsers(context.Background(), []models.User{{ID: 1, Name: "A", Email: "a@example.com"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !re.MatchString(key) {
-			t.Fatalf("key %q", key)
-		}
-		keys[key] = true
-	}
-	if len(keys) < 2 {
-		t.Fatalf("all exports in the same millisecond got the same key: %v", keys)
-	}
-	puts := store.stored()
-	if len(puts) != 8 || puts[0].contentType != "application/json" {
-		t.Fatalf("puts %d, content type %q", len(puts), puts[0].contentType)
-	}
-	var got []models.User
-	if err := json.Unmarshal(puts[0].body, &got); err != nil || len(got) != 1 || got[0].Email != "a@example.com" {
-		t.Fatalf("body %q: %v", puts[0].body, err)
-	}
-	if seen := obs.all(); seen[len(seen)-1] != [2]string{"put_export", "ok"} {
-		t.Fatalf("observed %v", seen)
-	}
-}
-
-func TestExport_EmptyIsArray(t *testing.T) {
+func TestAuditEvent_KeyFormatAndBody(t *testing.T) {
 	store := &integrationFakeStore{}
 	svc := NewIntegrationService(store, "b", integrationDiscardLogger())
-	integrationWaitReady(t, svc)
-	if _, err := svc.ExportUsers(context.Background(), nil); err != nil {
+	at := time.Date(2026, 11, 26, 15, 30, 0, 123456000, time.UTC)
+
+	ev := Event{Kind: KindUser, Action: ActionCreate, UserID: 42, Email: "a@example.com", RequestID: "r1", At: at}
+	key, err := svc.PutAuditEvent(context.Background(), ev)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if body := string(store.stored()[0].body); body != "[]" {
-		t.Fatalf("body %q", body)
+	if key != "audit/2026/11/26/153000.123456-create-42-1.json" {
+		t.Fatalf("key %q", key)
+	}
+	puts := store.stored()
+	if len(puts) != 1 || puts[0].key != key || puts[0].contentType != "application/json" {
+		t.Fatalf("puts %+v", puts)
+	}
+	var got Event
+	if err := json.Unmarshal(puts[0].body, &got); err != nil {
+		t.Fatalf("body %q is not one JSON object: %v", puts[0].body, err)
+	}
+	if got.Action != ActionCreate || got.UserID != 42 || got.RequestID != "r1" || !got.At.Equal(at) {
+		t.Fatalf("decoded %+v", got)
+	}
+	// Пользователей в S3 не храним: email в объект журнала не попадает.
+	if strings.Contains(string(puts[0].body), "email") || strings.Contains(string(puts[0].body), "a@example.com") {
+		t.Fatalf("body %s contains user email", puts[0].body)
+	}
+
+	// Та же операция в ту же микросекунду не перезаписывает первый объект.
+	key2, err := svc.PutAuditEvent(context.Background(), ev)
+	if err != nil || key2 == key {
+		t.Fatalf("second key %q, err %v", key2, err)
 	}
 }
 
-func TestExport_NotReadyDoesNotTouchStore(t *testing.T) {
-	store := &integrationFakeStore{}
-	svc := NewIntegrationService(store, "b", integrationDiscardLogger())
-	_, err := svc.ExportUsers(context.Background(), nil)
-	if !errors.Is(err, ErrStorageUnavailable) {
-		t.Fatalf("err %v", err)
-	}
-	if ensure, put := store.counts(); ensure != 0 || put != 0 {
-		t.Fatalf("store used: ensure %d, put %d", ensure, put)
+func TestAuditEvent_UsesUTCAndClockFallback(t *testing.T) {
+	zone := time.FixedZone("UTC+3", 3*3600)
+	at := time.Date(2026, 11, 27, 1, 5, 9, 0, zone) // 2026-11-26 22:05:09 UTC
+	svc := NewIntegrationService(&integrationFakeStore{}, "b", integrationDiscardLogger(),
+		WithNow(func() time.Time { return at }))
+	key, err := svc.PutAuditEvent(context.Background(), Event{Action: ActionDelete, UserID: 3})
+	if err != nil || key != "audit/2026/11/26/220509.000000-delete-3-1.json" {
+		t.Fatalf("key %q, err %v", key, err)
 	}
 }
 
-func TestExport_SingleAttemptAndCallback(t *testing.T) {
+func TestAuditEvent_RetriesThenError(t *testing.T) {
 	store := &integrationFakeStore{putFails: -1}
 	obs := &integrationObserved{}
 	var onErrOps []string
 	svc := NewIntegrationService(store, "b", integrationDiscardLogger(),
-		WithObserve(obs.observe), WithOnError(func(op string, _ error) { onErrOps = append(onErrOps, op) }))
-	integrationWaitReady(t, svc)
+		WithSleep((&integrationSleeper{}).sleep), WithObserve(obs.observe),
+		WithOnError(func(op string, _ error) { onErrOps = append(onErrOps, op) }))
 
-	if _, err := svc.ExportUsers(context.Background(), nil); err == nil {
-		t.Fatal("expected an error")
+	key, err := svc.PutAuditEvent(context.Background(), Event{Action: ActionUpdate, UserID: 1})
+	if err == nil || key != "" {
+		t.Fatalf("key %q, err %v", key, err)
 	}
-	if _, put := store.counts(); put != 1 {
-		t.Fatalf("Put called %d times, want 1", put)
+	if _, puts := store.counts(); puts != 3 {
+		t.Fatalf("Put called %d times, want 3", puts)
 	}
-	if seen := obs.all(); seen[len(seen)-1] != [2]string{"put_export", "error"} {
-		t.Fatalf("observed %v", seen)
+	if got := obs.all(); len(got) != 1 || got[0] != [2]string{"put_audit", "error"} {
+		t.Fatalf("observed %v", got)
 	}
-	if len(onErrOps) != 1 || onErrOps[0] != "put_export" {
+	if len(onErrOps) != 1 || onErrOps[0] != "put_audit" {
 		t.Fatalf("onError ops %v", onErrOps)
 	}
 }
 
 func TestIntegration_NilServiceIsNotReady(t *testing.T) {
 	var svc *IntegrationService
-	if svc.Ready() || svc.Bucket() != "" {
+	if svc.Ready() {
 		t.Fatal("nil service must be not ready")
 	}
 }
@@ -540,15 +521,15 @@ func TestIntegration_MinioRoundTrip(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	auditKey, err := svc.PutAuditBatch(ctx, [][]byte{[]byte(`{"action":"CREATE"}`), []byte(`{"action":"DELETE"}`)})
+	objectKey, err := svc.PutAuditEvent(ctx, Event{Kind: KindUser, Action: ActionCreate, UserID: 1, At: time.Now()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	exportKey, err := svc.ExportUsers(ctx, []models.User{{ID: 1, Name: "Ivan", Email: "ivan@example.com"}})
+	batchKey, err := svc.PutAuditBatch(ctx, [][]byte{[]byte(`{"action":"CREATE"}`), []byte(`{"action":"DELETE"}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("wrote %s and %s", auditKey, exportKey)
+	t.Logf("wrote %s and %s", objectKey, batchKey)
 
 	client, err := minio.New(endpoint, &minio.Options{Creds: credentials.NewStaticV4(ak, sk, ""), Region: "us-east-1"})
 	if err != nil {
@@ -562,7 +543,7 @@ func TestIntegration_MinioRoundTrip(t *testing.T) {
 		t.Logf("object %s (%d bytes)", obj.Key, obj.Size)
 		found[obj.Key] = true
 	}
-	if !found[auditKey] || !found[exportKey] {
+	if !found[objectKey] || !found[batchKey] {
 		t.Fatalf("written keys missing from the listing: %v", found)
 	}
 }

@@ -38,13 +38,13 @@ func New() *Metrics {
 		Registry: prometheus.NewRegistry(),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "http_requests_total",
-			Help: "HTTP requests by method, route template and status code.",
-		}, []string{"method", "route", "code"}),
+			Help: "HTTP requests by method, endpoint template and status code.",
+		}, []string{"method", "endpoint", "status"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "http_request_duration_seconds",
-			Help:    "Time spent inside the handler chain, by method and route template.",
+			Help:    "Time spent inside the handler chain, by method and endpoint template.",
 			Buckets: latencyBuckets,
-		}, []string{"method", "route"}),
+		}, []string{"method", "endpoint"}),
 		inFlight: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "http_requests_in_flight",
 			Help: "HTTP requests currently being served.",
@@ -77,7 +77,9 @@ func (m *Metrics) Handler() http.Handler {
 
 // Middleware считает каждый запрос, дошедший до next. Он оборачивает
 // роутер, а не подключается через router.Use, потому что Use не видит
-// обработчики 404 и 405. router нужен только для шаблона маршрута в метке.
+// обработчики 404 и 405. router нужен только для шаблона маршрута в метке endpoint.
+// Middleware стоит снаружи лимитера, поэтому ответы 429 попадают в
+// http_requests_total{status="429"}.
 func (m *Metrics) Middleware(router *mux.Router, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.inFlight.Inc()
@@ -86,21 +88,21 @@ func (m *Metrics) Middleware(router *mux.Router, next http.Handler) http.Handler
 		start := time.Now()
 		// Маршрут определяется до вызова next, потому
 		// что обработчики могут изменить запрос.
-		route := routeLabel(router, r)
+		endpoint := endpointLabel(router, r)
 		method := methodLabel(r.Method)
 		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
 		next.ServeHTTP(rec, r)
 
-		m.requests.WithLabelValues(method, route, strconv.Itoa(rec.code)).Inc()
-		m.duration.WithLabelValues(method, route).Observe(time.Since(start).Seconds())
+		m.requests.WithLabelValues(method, endpoint, strconv.Itoa(rec.code)).Inc()
+		m.duration.WithLabelValues(method, endpoint).Observe(time.Since(start).Seconds())
 	})
 }
 
-// routeLabel возвращает шаблон маршрута, чтобы число рядов метрики
+// endpointLabel возвращает шаблон маршрута, чтобы число рядов метрики
 // оставалось ограниченным: с сырым путём на каждый id появился бы свой
 // ряд. Результат Match не используется, при заданном NotFoundHandler
 // он true даже для 404, поэтому исход читается из MatchErr.
-func routeLabel(router *mux.Router, r *http.Request) string {
+func endpointLabel(router *mux.Router, r *http.Request) string {
 	var mm mux.RouteMatch
 	router.Match(r, &mm)
 	if mm.Route != nil && mm.MatchErr == nil {
@@ -168,7 +170,7 @@ func (m *Metrics) RegisterQueueLength(worker string, f func() int) error {
 }
 
 // S3Op учитывает операцию с объектным хранилищем. op принимает значения
-// put_audit, put_export или ensure_bucket, result это ok или error.
+// put_audit или ensure_bucket, result это ok или error.
 func (m *Metrics) S3Op(op, result string) {
 	m.s3Ops.WithLabelValues(op, result).Inc()
 }

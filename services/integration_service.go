@@ -3,19 +3,15 @@ package services
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
-
-	"go-microservice/models"
 )
 
 const (
@@ -24,21 +20,17 @@ const (
 	ensureBaseDelay = 250 * time.Millisecond
 	ensureMaxDelay  = 5 * time.Second
 
-	// Пачка аудита записывается не больше auditAttempts раз за всё время.
+	// Объект аудита записывается не больше auditAttempts раз.
 	auditAttempts  = 3
 	auditBaseDelay = 250 * time.Millisecond
 
-	contentTypeNDJSON = "application/x-ndjson"
 	contentTypeJSON   = "application/json"
+	contentTypeNDJSON = "application/x-ndjson"
 
 	// Имена операций, они же метка op в s3_operations_total и Action в событиях ошибок.
 	opEnsureBucket = "ensure_bucket"
 	opPutAudit     = "put_audit"
-	opPutExport    = "put_export"
 )
-
-// ErrStorageUnavailable возвращается, пока бакет не готов.
-var ErrStorageUnavailable = errors.New("storage unavailable")
 
 // ObjectStore это объектное хранилище, в которое пишет сервис интеграции.
 type ObjectStore interface {
@@ -48,7 +40,7 @@ type ObjectStore interface {
 
 // MinioStore реализует ObjectStore поверх MinIO, S3-совместимого
 // сервера. Встроенные повторы клиента при сетевых ошибках оставлены
-// включёнными, чтобы короткий сбой MinIO не стоил целой пачки.
+// включёнными, чтобы короткий сбой MinIO не стоил записи журнала.
 type MinioStore struct {
 	client *minio.Client
 	bucket string
@@ -115,8 +107,10 @@ func WithOnError(onError func(op string, err error)) Option {
 	return func(s *IntegrationService) { s.onError = onError }
 }
 
-// IntegrationService пишет пачки аудита и выгрузки пользователей в
-// объектное хранилище. Все методы безопасны для конкурентного вызова.
+// IntegrationService ведёт журнал операций в объектном хранилище: на каждое
+// событие POST, PUT или DELETE один JSON-объект или, в режиме пачек, одна
+// строка общего объекта JSONL. Самих пользователей в S3 нет, они живут в памяти
+// сервиса. Все методы безопасны для конкурентного вызова.
 type IntegrationService struct {
 	store  ObjectStore
 	bucket string
@@ -134,7 +128,7 @@ type IntegrationService struct {
 }
 
 // NewIntegrationService возвращает сервис поверх store. Имя бакета нужно
-// только для журнала и Bucket(), а в какой бакет писать, store знает сам.
+// только для журнала, а в какой бакет писать, store знает сам.
 func NewIntegrationService(store ObjectStore, bucket string, log *slog.Logger, opts ...Option) *IntegrationService {
 	s := &IntegrationService{
 		store:   store,
@@ -198,15 +192,31 @@ func (s *IntegrationService) Ready() bool {
 	return s != nil && s.ready.Load()
 }
 
-func (s *IntegrationService) Bucket() string {
-	if s == nil {
-		return ""
+// PutAuditEvent записывает событие отдельным JSON-объектом и возвращает его
+// ключ, например audit/2026/12/03/153012.123456-create-42-7.json: дата, время
+// с микросекундами, операция, id пользователя и порядковый номер. Номер не
+// даёт двум операциям в одну микросекунду перезаписать друг друга. Всего
+// делается три попытки.
+func (s *IntegrationService) PutAuditEvent(ctx context.Context, ev Event) (key string, err error) {
+	body, err := json.Marshal(ev)
+	if err != nil {
+		return "", fmt.Errorf("encode audit event: %w", err)
 	}
-	return s.bucket
+	at := ev.At
+	if at.IsZero() {
+		at = s.now()
+	}
+	key = fmt.Sprintf("audit/%s-%s-%d-%d.json",
+		at.UTC().Format("2006/01/02/150405.000000"), strings.ToLower(ev.Action), ev.UserID, s.seq.Add(1))
+	if err := s.put(ctx, key, body, contentTypeJSON); err != nil {
+		return "", err
+	}
+	return key, nil
 }
 
 // PutAuditBatch записывает lines (JSON-документы без перевода строки в конце)
-// одним объектом JSONL и возвращает его ключ. Всего делается три попытки.
+// одним объектом JSONL и возвращает его ключ, например
+// audit/2026/12/03/153012-batch-7.jsonl. Всего делается три попытки.
 func (s *IntegrationService) PutAuditBatch(ctx context.Context, lines [][]byte) (key string, err error) {
 	if len(lines) == 0 {
 		return "", nil
@@ -216,54 +226,31 @@ func (s *IntegrationService) PutAuditBatch(ctx context.Context, lines [][]byte) 
 		body.Write(l)
 		body.WriteByte('\n')
 	}
-	// Ключ задаётся до первой попытки, чтобы повторы
-	// перезаписывали тот же объект, а не плодили дубликаты.
-	now := s.now().UTC()
-	key = fmt.Sprintf("audit/%s-%d.jsonl", now.Format("2006/01/02/150405"), s.seq.Add(1))
+	key = fmt.Sprintf("audit/%s-batch-%d.jsonl", s.now().UTC().Format("2006/01/02/150405"), s.seq.Add(1))
+	if err := s.put(ctx, key, body.Bytes(), contentTypeNDJSON); err != nil {
+		return "", err
+	}
+	return key, nil
+}
 
+// put пишет объект под заранее выбранным ключом: повторы перезаписывают тот же
+// объект, а не плодят дубликаты. Пауза между попытками растёт вдвое.
+func (s *IntegrationService) put(ctx context.Context, key string, body []byte, contentType string) error {
+	var err error
 	delay := auditBaseDelay
 	for attempt := 1; ; attempt++ {
-		err = s.store.Put(ctx, key, body.Bytes(), contentTypeNDJSON)
+		err = s.store.Put(ctx, key, body, contentType)
 		if err == nil {
 			s.observe(opPutAudit, "ok")
-			return key, nil
+			return nil
 		}
 		if attempt == auditAttempts || s.sleep(ctx, delay) != nil {
 			break
 		}
 		delay *= 2
 	}
-	err = fmt.Errorf("put audit batch %s: %w", key, err)
+	err = fmt.Errorf("put audit object %s: %w", key, err)
 	s.observe(opPutAudit, "error")
 	s.onError(opPutAudit, err)
-	return "", err
-}
-
-// ExportUsers записывает снимок пользователей одним JSON-массивом и возвращает
-// ключ объекта. Попытка одна, потому что у запроса клиента есть срок.
-func (s *IntegrationService) ExportUsers(ctx context.Context, users []models.User) (key string, err error) {
-	if !s.Ready() {
-		return "", ErrStorageUnavailable
-	}
-	if users == nil {
-		users = []models.User{}
-	}
-	body, err := json.Marshal(users)
-	if err != nil {
-		return "", fmt.Errorf("encode users: %w", err)
-	}
-	// Миллисекунды и случайный суффикс нужны, чтобы две
-	// выгрузки в один момент не перезаписали друг друга.
-	var suffix [2]byte
-	_, _ = rand.Read(suffix[:])
-	key = fmt.Sprintf("exports/users-%s-%s.json", s.now().UTC().Format("20060102T150405.000Z"), hex.EncodeToString(suffix[:]))
-
-	if err := s.store.Put(ctx, key, body, contentTypeJSON); err != nil {
-		err = fmt.Errorf("put export %s: %w", key, err)
-		s.observe(opPutExport, "error")
-		s.onError(opPutExport, err)
-		return "", err
-	}
-	s.observe(opPutExport, "ok")
-	return key, nil
+	return err
 }

@@ -1,25 +1,14 @@
 package handlers
 
 import (
-	"context"
 	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/gorilla/mux"
 
-	"go-microservice/models"
 	"go-microservice/services"
 )
-
-// Integration описывает объектное хранилище так, как его видят
-// обработчики. Интерфейс объявлен здесь, рядом с потребителем,
-// чтобы handlers не зависели от конкретного сервиса.
-type Integration interface {
-	ExportUsers(ctx context.Context, users []models.User) (key string, err error)
-	Ready() bool
-	Bucket() string
-}
 
 // Deps передаёт обработчикам все зависимости, глобальных переменных в пакете нет.
 type Deps struct {
@@ -54,9 +43,6 @@ func NewRouter(d Deps) *mux.Router {
 		writeJSON(w, http.StatusOK, readyBody{Status: "ready", S3: s3})
 	}).Methods(http.MethodGet)
 
-	// Маршрут export регистрируется до /api/users/{id},
-	// иначе слово export попадёт в {id}.
-	registerIntegrationRoutes(r, d)
 	registerUserRoutes(r, d)
 
 	r.NotFoundHandler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

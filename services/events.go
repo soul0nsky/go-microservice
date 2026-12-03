@@ -11,9 +11,8 @@ import (
 )
 
 const (
-	KindUser   = "user"
-	KindExport = "export"
-	KindError  = "error"
+	KindUser  = "user"
+	KindError = "error"
 )
 
 // Действия событий. У KindError в Action вместо них
@@ -22,7 +21,6 @@ const (
 	ActionCreate = "CREATE"
 	ActionUpdate = "UPDATE"
 	ActionDelete = "DELETE"
-	ActionExport = "EXPORT"
 )
 
 // Имена воркеров, они же значения метки worker в метриках.
@@ -38,28 +36,41 @@ const (
 	resultPanic   = "panic"
 )
 
-// plannedFlushTimeout ограничивает плановую отправку пачки аудита, по таймеру или
-// по размеру. Последняя отправка при остановке идёт под контекстом завершения.
-const plannedFlushTimeout = 10 * time.Second
+// Режимы журнала операций в S3.
+const (
+	// AuditModeObject пишет каждое событие отдельным JSON-объектом.
+	// Это сценарий из задания и режим по умолчанию.
+	AuditModeObject = "object"
+	// AuditModeBatch копит события и пишет их одним объектом JSONL: один
+	// запрос в S3 на BatchSize событий вместо BatchSize запросов.
+	AuditModeBatch = "batch"
+)
+
+// auditPutTimeout ограничивает одну запись в S3 вместе с повторами, объекта или
+// пачки. Записи, начатые после Shutdown, идут ещё и под его контекстом.
+const auditPutTimeout = 10 * time.Second
 
 // Event это одна запись, которую обработчики передают фоновым воркерам.
 type Event struct {
-	Kind      string    `json:"kind"`
-	Action    string    `json:"action"`
-	UserID    int64     `json:"user_id,omitempty"`
-	Email     string    `json:"email,omitempty"`
-	Count     int       `json:"count,omitempty"`
-	Key       string    `json:"key,omitempty"`
+	Kind   string `json:"kind"`
+	Action string `json:"action"`
+	UserID int64  `json:"user_id,omitempty"`
+	// Email нужен только воркеру уведомлений. В JSON он не попадает, поэтому
+	// в журнал операций в S3 персональные данные пользователя не уходят.
+	Email     string    `json:"-"`
 	Code      int       `json:"code,omitempty"`
 	Err       string    `json:"error,omitempty"`
 	RequestID string    `json:"request_id"`
 	At        time.Time `json:"at"`
 }
 
-// AuditSink сохраняет пачку событий аудита. Каждая строка это одно
-// Event в JSON без перевода строки в конце. Повторы делает сам
-// приёмник, а диспетчер считает возвращённую ошибку потерей пачки.
+// AuditSink сохраняет журнал операций и возвращает ключ объекта. PutAuditEvent
+// пишет одно событие отдельным JSON-объектом, PutAuditBatch пишет пачку одним
+// объектом JSONL, где каждая строка это одно Event в JSON без перевода строки
+// в конце. Повторы делает сам приёмник, а диспетчер считает возвращённую
+// ошибку потерей события или пачки.
 type AuditSink interface {
+	PutAuditEvent(ctx context.Context, ev Event) (key string, err error)
 	PutAuditBatch(ctx context.Context, lines [][]byte) (key string, err error)
 }
 
@@ -68,11 +79,13 @@ type Observer interface {
 	WorkerEvent(worker, result string)
 }
 
-// DispatcherConfig задаёт размеры очередей воркеров и пачек аудита.
+// DispatcherConfig задаёт размеры очередей воркеров и режим журнала операций.
+// BatchSize и FlushInterval действуют только в режиме AuditModeBatch.
 type DispatcherConfig struct {
 	AuditBuffer   int
 	NotifyBuffer  int
 	ErrorsBuffer  int
+	AuditMode     string
 	BatchSize     int
 	FlushInterval time.Duration
 }
@@ -84,13 +97,15 @@ func DefaultDispatcherConfig() DispatcherConfig {
 		AuditBuffer:   4096,
 		NotifyBuffer:  1024,
 		ErrorsBuffer:  1024,
+		AuditMode:     AuditModeObject,
 		BatchSize:     100,
 		FlushInterval: 5 * time.Second,
 	}
 }
 
-// withDefaults заменяет неположительные значения. С нулевым буфером терялось бы
-// каждое событие, а неположительный интервал вызвал бы панику в time.NewTicker.
+// withDefaults заменяет неположительные значения и незнакомый режим. С нулевым
+// буфером терялось бы каждое событие, а неположительный интервал вызвал бы
+// панику в time.NewTicker.
 func (c DispatcherConfig) withDefaults() DispatcherConfig {
 	def := DefaultDispatcherConfig()
 	if c.AuditBuffer <= 0 {
@@ -101,6 +116,9 @@ func (c DispatcherConfig) withDefaults() DispatcherConfig {
 	}
 	if c.ErrorsBuffer <= 0 {
 		c.ErrorsBuffer = def.ErrorsBuffer
+	}
+	if c.AuditMode != AuditModeBatch {
+		c.AuditMode = AuditModeObject
 	}
 	if c.BatchSize <= 0 {
 		c.BatchSize = def.BatchSize
@@ -200,8 +218,6 @@ func (d *Dispatcher) Publish(ev Event) {
 		default:
 			targets[0], n = WorkerAudit, 1
 		}
-	case KindExport:
-		targets[0], n = WorkerAudit, 1
 	default:
 		// KindError и любой неизвестный вид. Лишняя строка
 		// в журнале ошибок лучше молча потерянного события.
@@ -265,8 +281,9 @@ func (d *Dispatcher) ErrorCounts() map[int]uint64 {
 }
 
 // Shutdown перестаёт принимать события, даёт воркерам дочитать очереди и ждёт
-// их или ctx. Последнюю пачку аудит отправляет под ctx, поэтому срок
-// вызывающего ограничивает всё завершение. Повторный вызов безопасен.
+// их или ctx. Записи аудита, начатые после вызова, идут под ctx, поэтому
+// срок вызывающего ограничивает дочитывание очереди. Запись, начатая раньше,
+// живёт не дольше auditPutTimeout. Повторный вызов безопасен.
 func (d *Dispatcher) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -363,8 +380,63 @@ func (d *Dispatcher) runErrors() {
 	}
 }
 
+// runAudit это горутина журнала операций. Счётчик worker_events_total{result="ok"}
+// значит, что событие обработано без паники; неудачная запись в S3 видна в
+// s3_operations_total{op="put_audit",result="error"} и в журнале.
+// Одна постоянная горутина с очередью,
+// а не новая на каждый запрос: поток к S3 ограничен, а обработчик не ждёт
+// записи и сразу отвечает клиенту.
 func (d *Dispatcher) runAudit() {
 	defer d.wg.Done()
+	if d.cfg.AuditMode == AuditModeBatch {
+		d.runAuditBatch()
+		return
+	}
+	// Режим object: на каждое событие POST, PUT или DELETE отдельный JSON-объект.
+	for ev := range d.auditCh {
+		d.safe(WorkerAudit, ev, func() {
+			d.logAudit(ev)
+			d.storeEvent(ev)
+		})
+	}
+}
+
+func (d *Dispatcher) logAudit(ev Event) {
+	d.log.Info("audit", "action", ev.Action, "user_id", ev.UserID, "request_id", ev.RequestID)
+}
+
+// putCtx возвращает контекст одной записи в S3. После Shutdown он
+// наследует срок завершения, чтобы дочитывание очереди не тянулось дольше.
+func (d *Dispatcher) putCtx() (context.Context, context.CancelFunc) {
+	parent := context.Background()
+	d.mu.RLock()
+	if d.stopCtx != nil {
+		parent = d.stopCtx
+	}
+	d.mu.RUnlock()
+	return context.WithTimeout(parent, auditPutTimeout)
+}
+
+// storeEvent пишет одно событие. Неудачная запись попадает в журнал, событие
+// отбрасывается: повторы уже сделал приёмник.
+func (d *Dispatcher) storeEvent(ev Event) {
+	if d.sink == nil {
+		d.log.Info("audit object skipped", "action", ev.Action, "user_id", ev.UserID)
+		return
+	}
+	ctx, cancel := d.putCtx()
+	defer cancel()
+	key, err := d.sink.PutAuditEvent(ctx, ev)
+	if err != nil {
+		d.log.Error("audit object lost", "action", ev.Action, "user_id", ev.UserID, "error", err)
+		return
+	}
+	d.log.Info("audit object stored", "action", ev.Action, "user_id", ev.UserID, "key", key)
+}
+
+// runAuditBatch копит события и отправляет пачку, когда набралось BatchSize
+// событий или прошёл FlushInterval. При остановке уходит остаток.
+func (d *Dispatcher) runAuditBatch() {
 	ticker := time.NewTicker(d.cfg.FlushInterval)
 	defer ticker.Stop()
 
@@ -373,45 +445,26 @@ func (d *Dispatcher) runAudit() {
 		select {
 		case ev, ok := <-d.auditCh:
 			if !ok {
-				// stopCtx задан до закрытия канала.
-				d.flush(d.stopCtx, batch)
+				d.flush(batch)
 				return
 			}
 			d.safe(WorkerAudit, ev, func() {
-				attrs := []any{"action", ev.Action, "request_id", ev.RequestID}
-				// Ноль означает, что пользователя нет (это
-				// выгрузка), такой id в журнал не пишется.
-				if ev.UserID > 0 {
-					attrs = append(attrs, "user_id", ev.UserID)
-				}
-				if ev.Kind == KindExport {
-					attrs = append(attrs, "count", ev.Count, "key", ev.Key)
-				}
-				d.log.Info("audit", attrs...)
+				d.logAudit(ev)
 				batch = append(batch, ev)
 			})
 			if len(batch) >= d.cfg.BatchSize {
-				d.flushPlanned(batch)
+				d.flush(batch)
 				batch = batch[:0]
 			}
 		case <-ticker.C:
-			d.flushPlanned(batch)
+			d.flush(batch)
 			batch = batch[:0]
 		}
 	}
 }
 
-func (d *Dispatcher) flushPlanned(batch []Event) {
-	if len(batch) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), plannedFlushTimeout)
-	defer cancel()
-	d.flush(ctx, batch)
-}
-
 // flush отправляет пачку в приёмник. Неудачная пачка пишется в журнал и отбрасывается.
-func (d *Dispatcher) flush(ctx context.Context, batch []Event) {
+func (d *Dispatcher) flush(batch []Event) {
 	if len(batch) == 0 {
 		return
 	}
@@ -428,6 +481,8 @@ func (d *Dispatcher) flush(ctx context.Context, batch []Event) {
 		}
 		lines = append(lines, line)
 	}
+	ctx, cancel := d.putCtx()
+	defer cancel()
 	var (
 		key string
 		err error
@@ -437,10 +492,10 @@ func (d *Dispatcher) flush(ctx context.Context, batch []Event) {
 	})
 	switch {
 	case !ran:
-		d.log.Error("audit batch lost", "events", len(batch), "err", "sink panicked")
+		d.log.Error("audit batch lost", "events", len(batch), "error", "sink panicked")
 	case err != nil:
-		d.log.Error("audit batch lost", "events", len(batch), "err", err)
+		d.log.Error("audit batch lost", "events", len(batch), "error", err)
 	default:
-		d.log.Info("audit flush", "events", len(batch), "key", key)
+		d.log.Info("audit batch stored", "events", len(batch), "key", key)
 	}
 }
